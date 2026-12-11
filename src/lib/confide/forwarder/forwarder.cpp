@@ -43,6 +43,22 @@ Result<std::string> state_of(std::string_view body) {
   return std::string{state->get_string()};
 }
 
+// {"offset": N} from GET .../uploads/{path}.
+Result<std::uint64_t> offset_of(std::string_view body) {
+  boost::system::error_code ec;
+  const json::value v = json::parse(body, ec);
+  const auto* obj = ec ? nullptr : v.if_object();
+  const auto* offset = obj == nullptr ? nullptr : obj->if_contains("offset");
+  if (offset == nullptr) {
+    return fail(ErrCode::internal, "peer sent no upload offset");
+  }
+  const auto n = offset->to_number<std::uint64_t>(ec);
+  if (ec) {
+    return fail(ErrCode::internal, "peer sent a bad upload offset");
+  }
+  return n;
+}
+
 }  // namespace
 
 Forwarder::Forwarder(transaction::TransactionService& service, const storage::FileStore& store,
@@ -57,6 +73,7 @@ bool Forwarder::is_transient(ErrCode code) {
   switch (code) {
   case ErrCode::unavailable:
   case ErrCode::throttled:
+  case ErrCode::resume_conflict:
   case ErrCode::internal:
   case ErrCode::io:
   case ErrCode::integrity:
@@ -213,14 +230,30 @@ Result<void> Forwarder::push(const common::TransactionId& id) {
 
   if (!committed_there) {
     for (const auto& file : tx.files) {
+      const auto encoded = net::url_encode_path(file.path.str());
+      // After an earlier attempt the peer may hold part of the file (FR-15):
+      // send only the rest. A fresh push has nothing there to ask about.
+      std::uint64_t offset = 0;
+      if (!created) {
+        CFD_TRY(reply, client.call(http_verb::get,
+                                   std::format("{}/uploads/{}?sha256={}&length={}", target,
+                                               encoded, file.sha256.to_hex(), file.size)));
+        CFD_TRY(at, offset_of(reply));
+        offset = at;
+      }
       CFD_TRY(source, store_.open_read(id, file.path));
+      CFD_TRYV(source.seek(offset));
+      if (offset != 0) {
+        tlog_.info(kTag, "{} {}: resuming at byte {} of {}", id.str(), file.path.str(), offset,
+                   file.size);
+      }
       auto sent = client.upload(
-          target + "/files/" + net::url_encode_path(file.path.str()),
+          target + "/files/" + encoded,
           net::BodySource{
-              .size = file.size,
+              .size = file.size - offset,
               .read = [&source](std::span<std::byte> buf) { return source.read(buf); },
           },
-          file.sha256);
+          net::UploadRange{.sha256 = file.sha256, .length = file.size, .offset = offset});
       if (!sent) {
         return std::unexpected(Error::make(
             sent.error().code, std::format("{}: {}", file.path.str(), sent.error().detail)));

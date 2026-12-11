@@ -791,8 +791,11 @@ Forwarder::run()                       // one worker thread, one push at a time
 │   │       GET /internal/transactions/{id} -> "open": send the files again
 │   │                                        else: only the confirmation got lost
 │   ├── for each FileEntry: PUT /internal/transactions/{id}/files/{path}
+│   │     after a 409 above: GET .../uploads/{path}?sha256=&length= first and
+│   │       seek the file to that offset: only the rest is sent (FR-15)
 │   │     body streamed from store.open_read() in 256 KiB chunks,
-│   │     X-Checksum-SHA256 = entry.sha256 (the peer checks it, NFR-6)
+│   │     X-Checksum-SHA256 = entry.sha256 (the peer checks it, NFR-6),
+│   │     X-Upload-Length = entry.size, X-Upload-Offset
 │   ├── POST /internal/transactions/{id}/commit     // peer re-hashes, logs `received`
 │   └── service.mark_delivered(id)     // committed -> delivered, blog `forwarded`
 └── on error:
