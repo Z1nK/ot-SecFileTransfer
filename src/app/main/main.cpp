@@ -259,7 +259,8 @@ Result<void> serve(const config::Config& cfg, const common::IClock& clock, loggi
   forwarder::Forwarder forwarding(service, store, tlog, std::move(forward_options));
   forward = &forwarding;
 
-  api::TransactionHandlers handlers(service, blog, tlog);
+  api::TransactionHandlers handlers(
+      service, blog, tlog, api::HandlerOptions{.max_upload_bytes = cfg.rest().max_upload_bytes});
   api::Router router;
   CFD_TRYV(handlers.register_routes(router));
 
