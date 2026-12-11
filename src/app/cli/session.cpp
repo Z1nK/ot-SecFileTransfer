@@ -4,6 +4,7 @@
 
 #include <openssl/crypto.h>
 
+#include <chrono>
 #include <iostream>
 #include <utility>
 
@@ -47,8 +48,15 @@ Result<Session> open_session(const Global& global, Scope scope) {
     std::cerr << "ftc: warning: plain http, the password and token are sent unencrypted\n";
   }
   CFD_TRY(cache, TokenCache::for_server(url, global.user, scope == Scope::admin));
-  CFD_TRY(client,
-          HttpClient::create(std::move(url), {.ca_file = global.ca_file, .user_agent = "ftc"}));
+  // A connection where nothing moves for this long counts as broken, so a
+  // crashed server or a dropped network ends in a retry (FR-15) instead of
+  // a wait forever: without the peer's reset nothing else would notice.
+  // Long enough for the server to fsync a large file or re-hash a large
+  // transaction on commit.
+  constexpr std::chrono::minutes kIdleTimeout{2};
+  CFD_TRY(client, HttpClient::create(std::move(url), {.ca_file = global.ca_file,
+                                                      .io_timeout = kIdleTimeout,
+                                                      .user_agent = "ftc"}));
   return Session{.client = std::move(client), .cache = std::move(cache), .scope = scope};
 }
 

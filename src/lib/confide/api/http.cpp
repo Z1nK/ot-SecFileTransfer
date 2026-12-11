@@ -19,6 +19,7 @@ http::status status_for(ErrCode code) {
   case ErrCode::notfound:
     return http::status::not_found;
   case ErrCode::conflict:
+  case ErrCode::resume_conflict:
     return http::status::conflict;
   case ErrCode::gone:
     return http::status::gone;

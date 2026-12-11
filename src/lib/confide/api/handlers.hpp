@@ -5,11 +5,15 @@
 #include "transaction/service.hpp"
 
 #include <cstddef>
+#include <cstdint>
 
 namespace confide::api {
 
 struct HandlerOptions {
   std::size_t max_json_bytes = std::size_t{64} * 1024;  // limit for JSON request bodies
+  // Largest file (X-Upload-Length); 0 = no limit. The server's body limit
+  // only sees one request, and a resumed file arrives in several.
+  std::uint64_t max_upload_bytes = 0;
 };
 
 // Translates REST calls into TransactionService calls and errors into status
@@ -38,9 +42,18 @@ public:
   asio::awaitable<void> get(RequestContext& ctx);
 
   // PUT /transactions/{id}/files/{path*}   -> 201 + file entry
-  // Streams the body into PendingUpload in storage::kChunkBytes chunks and
-  // checks the optional X-Checksum-SHA256 header (`integrity` -> 422).
+  // Required headers: X-Checksum-SHA256 and X-Upload-Length (the whole
+  // file); X-Upload-Offset (default 0) continues an interrupted upload, and
+  // the body is then the rest of the file (FR-15). Streams the body into
+  // PendingUpload in storage::kChunkBytes chunks (`integrity` -> 422). If
+  // the connection breaks, the bytes received so far are kept.
   asio::awaitable<void> upload(RequestContext& ctx);
+
+  // GET /transactions/{id}/uploads/{path*}?sha256=HEX&length=N
+  //                                        -> 200 + {"offset": N}
+  // Where to continue an interrupted upload of this content: 0 if there is
+  // nothing to continue (409 `resume_conflict` while it is still running).
+  asio::awaitable<void> upload_offset(RequestContext& ctx);
 
   // DELETE /transactions/{id}/files/{path*} -> 204
   asio::awaitable<void> remove_file(RequestContext& ctx);
@@ -69,8 +82,10 @@ public:
   asio::awaitable<void> receive(RequestContext& ctx);
 
   // GET  /internal/transactions/{id},
-  // PUT  /internal/transactions/{id}/files/{path*} and
-  // POST /internal/transactions/{id}/commit use get(), upload() and commit():
+  // PUT  /internal/transactions/{id}/files/{path*},
+  // GET  /internal/transactions/{id}/uploads/{path*} and
+  // POST /internal/transactions/{id}/commit use get(), upload(),
+  // upload_offset() and commit():
   // the Caller carries is_peer, and the service applies the peer rules. The
   // GET lets a forwarder that retries see how far an earlier push got.
 

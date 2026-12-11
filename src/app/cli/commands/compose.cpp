@@ -11,6 +11,8 @@
 
 #include <boost/beast/http/verb.hpp>
 
+#include <algorithm>
+#include <chrono>
 #include <iostream>
 #include <optional>
 #include <utility>
@@ -30,6 +32,12 @@ void id_and_paths(po::options_description& /*desc*/, po::options_description& hi
   pos.add("id", 1).add("path", -1);
 }
 
+void add_options(po::options_description& desc, po::options_description& hidden,
+                 po::positional_options_description& pos) {
+  retry_option(desc);
+  id_and_paths(desc, hidden, pos);
+}
+
 void create_options(po::options_description& desc, po::options_description& /*hidden*/,
                     po::positional_options_description& /*pos*/) {
   new_transaction_options(desc);
@@ -47,7 +55,7 @@ Result<void> run_add(const Global& global, const po::variables_map& vm) {
   CFD_TRY(id, common::TransactionId::parse(vm["id"].as<std::string>()));
   CFD_TRY(files, collect_files(vm["path"].as<std::vector<std::string>>()));
   CFD_TRY(client, connect(global));
-  CFD_TRYV(upload_files(client, id, files, print_uploaded));
+  CFD_TRYV(upload_files(client, id, files, print_uploaded, retry_from(vm)));
   std::cout << "added " << files.size() << " files to " << id.str() << '\n';
   return {};
 }
@@ -77,10 +85,16 @@ void id_only(po::options_description& /*desc*/, po::options_description& hidden,
   pos.add("id", 1);
 }
 
+void commit_options(po::options_description& desc, po::options_description& hidden,
+                    po::positional_options_description& pos) {
+  retry_option(desc);
+  id_only(desc, hidden, pos);
+}
+
 Result<void> run_commit(const Global& global, const po::variables_map& vm) {
   CFD_TRY(id, common::TransactionId::parse(vm["id"].as<std::string>()));
   CFD_TRY(client, connect(global));
-  CFD_TRY(tx, commit_transaction(client, id));
+  CFD_TRY(tx, commit_transaction(client, id, retry_from(vm)));
   std::cout << "committed " << id.str() << " (" << num(tx, "file_count") << " files, "
             << num(tx, "total_bytes") << " bytes)\n";
   return {};
@@ -127,8 +141,27 @@ NewTransaction new_transaction_from(const po::variables_map& vm) {
   };
 }
 
-void print_uploaded(const LocalFile& file) {
-  std::cout << "  " << file.path.str() << '\n';
+void print_uploaded(const LocalFile& file, bool skipped) {
+  std::cout << "  " << file.path.str() << (skipped ? " (already there)" : "") << '\n';
+}
+
+void retry_option(po::options_description& desc) {
+  desc.add_options()("retries", po::value<int>()->default_value(RetryOptions{}.retries)->value_name("N"),
+                     "if the connection breaks, try again up to N times in a row (an upload "
+                     "continues where it stopped); 0 = give up at once");
+}
+
+RetryOptions retry_from(const po::variables_map& vm) {
+  RetryOptions out;
+  if (vm.contains("retries")) {
+    out.retries = std::max(0, vm["retries"].as<int>());
+  }
+  out.on_retry = [](const Error& err, int failures, int retries, std::chrono::milliseconds wait) {
+    std::cerr << "ftc: " << err.detail << "; retrying in "
+              << std::chrono::duration_cast<std::chrono::seconds>(wait).count() << " s ("
+              << failures << '/' << retries << ")\n";
+  };
+  return out;
 }
 
 const Command kCreate{
@@ -137,9 +170,11 @@ const Command kCreate{
     .options = create_options,
     .run = run_create,
 };
-const Command kAdd{.name = "add", .synopsis = " ID PATH...", .options = id_and_paths, .run = run_add};
+const Command kAdd{
+    .name = "add", .synopsis = " [--retries N] ID PATH...", .options = add_options, .run = run_add};
 const Command kRm{.name = "rm", .synopsis = " ID PATH...", .options = id_and_paths, .run = run_rm};
-const Command kCommit{.name = "commit", .synopsis = " ID", .options = id_only, .run = run_commit};
+const Command kCommit{
+    .name = "commit", .synopsis = " [--retries N] ID", .options = commit_options, .run = run_commit};
 const Command kDelete{.name = "delete", .synopsis = " ID", .options = id_only, .run = run_delete};
 const Command kRetry{.name = "retry", .synopsis = " ID", .options = id_only, .run = run_retry};
 

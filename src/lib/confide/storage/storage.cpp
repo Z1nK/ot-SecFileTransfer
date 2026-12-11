@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
+#include <optional>
 #include <format>
 #include <system_error>
 
@@ -18,6 +20,7 @@ using common::ByteSpan;
 using common::ErrCode;
 using common::RelativePath;
 using common::Sha256;
+using common::Sha256Digest;
 using common::TransactionId;
 using detail::fail;
 using detail::io_error;
@@ -28,6 +31,9 @@ namespace {
 constexpr std::string_view kTmpDir = "tmp";
 constexpr std::string_view kTransactionsDir = "transactions";
 constexpr std::string_view kFilesDir = "files";
+constexpr std::string_view kPartialDir = "partial";
+constexpr std::string_view kPartExt = ".part";
+constexpr std::string_view kKeyExt = ".key";
 
 // Unique temp file name within this process. tmp/ is cleared on startup and
 // one storage dir belongs to one server, so a counter is enough.
@@ -39,6 +45,51 @@ std::string next_tmp_name(const TransactionId& id) {
 bool is_regular(const fs::path& p) {
   std::error_code ec;
   return fs::is_regular_file(p, ec);
+}
+
+std::string encode_key(const UploadKey& key) {
+  return std::format("{} {}\n", key.sha256.to_hex(), key.length);
+}
+
+// nullopt if the file is missing or not what encode_key() wrote (e.g. torn
+// by a crash): the partial file is then treated as one for another key.
+std::optional<UploadKey> read_key(const fs::path& p) {
+  auto file = open_file(p, "rb", kKeyExt);
+  if (!file) {
+    return std::nullopt;
+  }
+  char buf[128] = {};  // NOLINT(cppcoreguidelines-avoid-c-arrays)
+  const std::size_t n = std::fread(buf, 1, sizeof(buf) - 1, file->get());
+  const std::string_view text{buf, n};
+  const auto space = text.find(' ');
+  if (space == std::string_view::npos || text.empty() || text.back() != '\n') {
+    return std::nullopt;
+  }
+  auto sha = Sha256Digest::from_hex(text.substr(0, space));
+  const auto digits = text.substr(space + 1, text.size() - space - 2);
+  std::uint64_t length = 0;
+  const auto [end, err] = std::from_chars(digits.data(), digits.data() + digits.size(), length);
+  if (!sha || err != std::errc{} || end != digits.data() + digits.size() || digits.empty()) {
+    return std::nullopt;
+  }
+  return UploadKey{.sha256 = *sha, .length = length};
+}
+
+// Writes the key next to a fresh partial file; fsynced, so a key on disk
+// never names bytes that are not there.
+Result<void> write_key(const fs::path& p, const UploadKey& key, std::string_view subject) {
+  CFD_TRY(file, open_file(p, "wb", subject));
+  const auto text = encode_key(key);
+  if (std::fwrite(text.data(), 1, text.size(), file.get()) != text.size()) {
+    return io_error("write key of", subject, detail::last_errno());
+  }
+  return detail::sync_file(file.get(), subject);
+}
+
+void remove_pair(const fs::path& part, const fs::path& key) {
+  std::error_code ec;
+  fs::remove(part, ec);
+  fs::remove(key, ec);
 }
 
 }  // namespace
@@ -74,6 +125,23 @@ fs::path FileStore::transaction_dir(const TransactionId& id) const {
 
 fs::path FileStore::files_dir(const TransactionId& id) const {
   return transaction_dir(id) / kFilesDir;
+}
+
+fs::path FileStore::partial_dir(const TransactionId& id) const {
+  return transaction_dir(id) / kPartialDir;
+}
+
+// Named by a hash of the path: flat, fixed length, and nothing in the
+// client's path ends up in a file name outside files/.
+Result<FileStore::PartialPaths> FileStore::partial_paths(const TransactionId& id,
+                                                         const RelativePath& path) const {
+  CFD_TRY(digest, Sha256::of(path.str()));
+  const auto base = partial_dir(id) / digest.to_hex();
+  auto part = base;
+  part += kPartExt;
+  auto key = base;
+  key += kKeyExt;
+  return PartialPaths{.part = std::move(part), .key = std::move(key)};
 }
 
 Result<void> FileStore::create_transaction(const TransactionId& id) {
@@ -140,8 +208,137 @@ Result<Upload> FileStore::begin_write(const TransactionId& id, fs::path final_pa
                 std::move(path)};
 }
 
-Result<Upload> FileStore::begin_upload(const TransactionId& id, const RelativePath& path) {
-  return begin_write(id, path.under(files_dir(id)), path);
+Result<Upload> FileStore::begin_upload(const TransactionId& id, const RelativePath& path,
+                                       const UploadKey& key, std::uint64_t offset) {
+  if (!has_transaction(id)) {
+    return fail(ErrCode::notfound, std::format("storage: no transaction {}", id.str()));
+  }
+  if (offset > key.length) {
+    return fail(ErrCode::validation,
+                std::format("storage: offset {} is past the end of '{}' ({} bytes)", offset,
+                            path.str(), key.length));
+  }
+  CFD_TRY(paths, partial_paths(id, path));
+  CFD_TRY(hasher, Sha256::create());
+
+  if (offset == 0) {
+    std::error_code ec;
+    fs::create_directories(partial_dir(id), ec);
+    if (ec) {
+      return io_error("create partial folder of", id.str(), ec);
+    }
+    // Key first, then a truncated .part: a crash in between leaves a key
+    // with an empty or missing file, which partial_offset() reads as 0.
+    CFD_TRYV(write_key(paths.key, key, path.str()));
+    CFD_TRY(file, open_file(paths.part, "wb", path.str()));
+    return Upload{std::move(file), std::move(hasher), std::move(paths.part),
+                  path.under(files_dir(id)), path, std::move(paths.key), key, 0};
+  }
+
+  const auto refuse = [&](std::string_view why) {
+    return fail(ErrCode::resume_conflict,
+                std::format("storage: can't continue '{}' at byte {}: {}", path.str(), offset, why));
+  };
+  if (read_key(paths.key) != key) {
+    return refuse("no partial file for this content");
+  }
+  std::error_code ec;
+  const auto have = fs::file_size(paths.part, ec);
+  if (ec) {
+    return refuse("no partial file for this content");
+  }
+  if (have != offset) {
+    return refuse(std::format("{} bytes received so far", have));
+  }
+
+  // Rebuild the hasher from the bytes already there. Only reads a local
+  // file, so it is much faster than receiving them again.
+  {
+    CFD_TRY(in, open_file(paths.part, "rb", path.str()));
+    std::vector<std::byte> buf(kChunkBytes);
+    std::uint64_t left = offset;
+    while (left > 0) {
+      const auto want = static_cast<std::size_t>(std::min<std::uint64_t>(left, buf.size()));
+      const std::size_t n = std::fread(buf.data(), 1, want, in.get());
+      if (n != want) {
+        return io_error("read partial", path.str(), detail::last_errno());
+      }
+      CFD_TRYV(hasher.update(ByteSpan{buf.data(), n}));
+      left -= n;
+    }
+  }
+  CFD_TRY(file, open_file(paths.part, "ab", path.str()));
+  return Upload{std::move(file), std::move(hasher), std::move(paths.part),
+                path.under(files_dir(id)), path, std::move(paths.key), key, offset};
+}
+
+Result<std::uint64_t> FileStore::partial_offset(const TransactionId& id, const RelativePath& path,
+                                                const UploadKey& key) {
+  if (!has_transaction(id)) {
+    return fail(ErrCode::notfound, std::format("storage: no transaction {}", id.str()));
+  }
+  CFD_TRY(paths, partial_paths(id, path));
+  std::error_code ec;
+  const auto have = fs::file_size(paths.part, ec);
+  if (ec) {
+    return std::uint64_t{0};
+  }
+  if (read_key(paths.key) != key || have > key.length) {
+    remove_pair(paths.part, paths.key);
+    return std::uint64_t{0};
+  }
+  return have;
+}
+
+Result<void> FileStore::remove_partial(const TransactionId& id, const RelativePath& path) {
+  CFD_TRY(paths, partial_paths(id, path));
+  std::error_code ec;
+  fs::remove(paths.part, ec);
+  if (ec) {
+    return io_error("remove partial", path.str(), ec);
+  }
+  fs::remove(paths.key, ec);
+  if (ec) {
+    return io_error("remove partial", path.str(), ec);
+  }
+  return {};
+}
+
+Result<void> FileStore::remove_partials(const TransactionId& id) {
+  std::error_code ec;
+  fs::remove_all(partial_dir(id), ec);
+  if (ec) {
+    return io_error("remove partial files of", id.str(), ec);
+  }
+  return {};
+}
+
+Result<std::size_t> FileStore::sweep_partials(std::chrono::seconds max_idle) {
+  CFD_TRY(ids, list_transactions());
+  const auto cutoff = fs::file_time_type::clock::now() - max_idle;
+  std::size_t removed = 0;
+  for (const auto& id : ids) {
+    std::error_code ec;
+    std::vector<fs::path> stale;
+    for (fs::directory_iterator it{partial_dir(id), ec}, end; !ec && it != end;
+         it.increment(ec)) {
+      if (it->path().extension() != kPartExt) {
+        continue;
+      }
+      const auto mtime = it->last_write_time(ec);
+      if (!ec && mtime < cutoff) {
+        stale.push_back(it->path());
+      }
+    }
+    // A missing partial/ is the usual case; other errors only skip this one.
+    for (const auto& part : stale) {
+      auto key = part;
+      key.replace_extension(kKeyExt);
+      remove_pair(part, key);
+      ++removed;
+    }
+  }
+  return removed;
 }
 
 Result<Download> FileStore::open_read(const TransactionId& id, const RelativePath& path) const {

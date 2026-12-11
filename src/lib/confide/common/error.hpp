@@ -37,6 +37,12 @@ enum class ErrCode : uint8_t {
   // FR-3).
   conflict,
 
+  // 409. A resumed upload can't continue as asked (FR-15): another upload
+  // of the same file is still running, or X-Upload-Offset is not where the
+  // bytes received so far end. The client asks for the offset again
+  // (GET .../uploads/{path}) and retries after a short wait.
+  resume_conflict,
+
   // 410. Transaction exists but is `expired` and waiting for the retention
   // job to delete it (retention, FR-9). Once deleted it becomes `notfound`.
   gone,
@@ -81,6 +87,8 @@ inline std::string_view to_string(ErrCode code) {
     return "notfound";
   case ErrCode::conflict:
     return "conflict";
+  case ErrCode::resume_conflict:
+    return "resume_conflict";
   case ErrCode::gone:
     return "gone";
   case ErrCode::integrity:

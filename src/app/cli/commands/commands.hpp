@@ -47,7 +47,12 @@ void new_transaction_options(po::options_description& desc);
 NewTransaction new_transaction_from(const po::variables_map& vm);
 
 // Prints each file's path as upload_files() stores it (`send` and `add`).
-void print_uploaded(const LocalFile& file);
+void print_uploaded(const LocalFile& file, bool skipped);
+
+// --retries of `send`, `add` and `commit`, and the RetryOptions it gives:
+// each retry is announced on stderr.
+void retry_option(po::options_description& desc);
+RetryOptions retry_from(const po::variables_map& vm);
 
 // commands/query.cpp
 extern const Command kInbox;

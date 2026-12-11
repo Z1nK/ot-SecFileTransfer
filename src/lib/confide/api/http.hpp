@@ -30,6 +30,11 @@ using RequestHeader = http::request_header<>;
 // digest on a download.
 inline constexpr std::string_view kChecksumHeader = "X-Checksum-SHA256";
 
+// Resumable uploads (FR-15): size of the whole file, and where the body of
+// this request starts in it (0 if absent).
+inline constexpr std::string_view kUploadLengthHeader = "X-Upload-Length";
+inline constexpr std::string_view kUploadOffsetHeader = "X-Upload-Offset";
+
 // HTTP status for each error code, as documented in common/error.hpp.
 http::status status_for(common::ErrCode code);
 

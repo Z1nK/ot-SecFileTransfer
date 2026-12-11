@@ -3,7 +3,12 @@
 #include "api/blocking.hpp"
 #include "api/json.hpp"
 
+#include <boost/json.hpp>
+
 #include <array>
+#include <charconv>
+#include <cstdint>
+#include <format>
 #include <string>
 #include <utility>
 #include <vector>
@@ -17,6 +22,45 @@ using common::Error;
 
 std::string_view sv(beast::string_view s) {
   return {s.data(), s.size()};
+}
+
+Result<std::uint64_t> parse_size(std::string_view text, std::string_view name) {
+  std::uint64_t value = 0;
+  const auto [end, err] = std::from_chars(text.data(), text.data() + text.size(), value);
+  if (text.empty() || err != std::errc{} || end != text.data() + text.size()) {
+    return std::unexpected(
+        Error::make(ErrCode::validation, std::format("{}: not a byte count", name)));
+  }
+  return value;
+}
+
+Result<common::Sha256Digest> parse_digest(std::string_view text, std::string_view name) {
+  if (text.empty()) {
+    return std::unexpected(Error::make(ErrCode::validation, std::format("{} is missing", name)));
+  }
+  auto digest = common::Sha256Digest::from_hex(text);
+  if (!digest) {
+    return std::unexpected(Error::make(ErrCode::validation,
+                                       std::format("{}: {}", name, digest.error().detail)));
+  }
+  return *digest;
+}
+
+// The UploadKey from X-Checksum-SHA256 and X-Upload-Length, both required.
+Result<storage::UploadKey> upload_key(std::string_view sha_text, std::string_view length_text,
+                                      std::string_view sha_name, std::string_view length_name,
+                                      std::uint64_t max_bytes) {
+  CFD_TRY(sha, parse_digest(sha_text, sha_name));
+  if (length_text.empty()) {
+    return std::unexpected(
+        Error::make(ErrCode::validation, std::format("{} is missing", length_name)));
+  }
+  CFD_TRY(length, parse_size(length_text, length_name));
+  if (max_bytes != 0 && length > max_bytes) {
+    return std::unexpected(Error::make(
+        ErrCode::validation, std::format("file is larger than the limit of {} bytes", max_bytes)));
+  }
+  return storage::UploadKey{.sha256 = sha, .length = length};
 }
 
 }  // namespace
@@ -97,6 +141,12 @@ Result<void> TransactionHandlers::register_routes(Router& router) {
           .fn = &TransactionHandlers::remove_file,
       },
       Def{
+          .method = verb::get,
+          .pattern = "/transactions/{id}/uploads/{path*}",
+          .access = Access::user,
+          .fn = &TransactionHandlers::upload_offset,
+      },
+      Def{
           .method = verb::post,
           .pattern = "/internal/transactions",
           .access = Access::peer,
@@ -113,6 +163,12 @@ Result<void> TransactionHandlers::register_routes(Router& router) {
           .pattern = "/internal/transactions/{id}/files/{path*}",
           .access = Access::peer,
           .fn = &TransactionHandlers::upload,
+      },
+      Def{
+          .method = verb::get,
+          .pattern = "/internal/transactions/{id}/uploads/{path*}",
+          .access = Access::peer,
+          .fn = &TransactionHandlers::upload_offset,
       },
       Def{
           .method = verb::post,
@@ -188,28 +244,53 @@ asio::awaitable<void> TransactionHandlers::upload(RequestContext& ctx) {
     co_return co_await fail(ctx, path.error());
   }
 
-  std::optional<common::Sha256Digest> expected;
-  const auto header = sv(ctx.exchange.request()[kChecksumHeader]);
-  if (!header.empty()) {
-    auto digest = common::Sha256Digest::from_hex(header);
-    if (!digest) {
-      co_return co_await fail(
-          ctx, Error::make(ErrCode::validation,
-                           std::string{kChecksumHeader} + ": " + digest.error().detail));
+  const auto& req = ctx.exchange.request();
+  auto key = upload_key(sv(req[kChecksumHeader]), sv(req[kUploadLengthHeader]), kChecksumHeader,
+                        kUploadLengthHeader, options_.max_upload_bytes);
+  if (!key) {
+    co_return co_await fail(ctx, key.error());
+  }
+  std::uint64_t offset = 0;
+  if (const auto text = sv(req[kUploadOffsetHeader]); !text.empty()) {
+    auto parsed = parse_size(text, kUploadOffsetHeader);
+    if (!parsed) {
+      co_return co_await fail(ctx, parsed.error());
     }
-    expected = *digest;
+    offset = *parsed;
+  }
+  if (offset > key->length) {
+    co_return co_await fail(
+        ctx, Error::make(ErrCode::validation, std::format("{} is past {}", kUploadOffsetHeader,
+                                                          kUploadLengthHeader)));
+  }
+  if (const auto body = ctx.exchange.content_length(); body && *body != key->length - offset) {
+    co_return co_await fail(
+        ctx, Error::make(ErrCode::validation,
+                         std::format("body has {} bytes, {} - {} = {} expected", *body,
+                                     kUploadLengthHeader, kUploadOffsetHeader,
+                                     key->length - offset)));
   }
 
-  auto pending =
-      co_await offload(ctx.blocking, [&] { return service_.begin_upload(ctx.caller, *id, *path); });
+  auto pending = co_await offload(ctx.blocking, [&] {
+    return service_.begin_upload(ctx.caller, *id, *path, *key, offset);
+  });
   if (!pending) {
     co_return co_await fail(ctx, pending.error());
+  }
+  if (offset != 0) {
+    tlog_.info("api", "{} {}: resuming at byte {} of {}", id->str(), path->str(), offset,
+               key->length);
   }
 
   std::vector<std::byte> buf(storage::kChunkBytes);
   while (true) {
     auto n = co_await ctx.exchange.read_body(buf);
     if (!n) {
+      // Usually the connection is gone: keep what arrived for a resume.
+      auto kept = co_await offload(ctx.blocking, [&] { return pending->suspend(); });
+      tlog_.info("api", "{} {}: interrupted at byte {} of {}{}: {}", id->str(), path->str(),
+                 pending->size(), key->length, kept ? ", kept for a resume" : "",
+                 n.error().detail);
       co_return co_await fail(ctx, n.error());
     }
     if (*n == 0) {
@@ -223,11 +304,35 @@ asio::awaitable<void> TransactionHandlers::upload(RequestContext& ctx) {
   }
 
   // fsync and rename: may take long for a large file.
-  auto entry = co_await offload(ctx.blocking, [&] { return pending->finish(expected); });
+  auto entry = co_await offload(ctx.blocking, [&] { return pending->finish(); });
   if (!entry) {
     co_return co_await fail(ctx, entry.error());
   }
   co_await ctx.exchange.send(Response::json(http::status::created, encode_file(*entry)));
+}
+
+asio::awaitable<void> TransactionHandlers::upload_offset(RequestContext& ctx) {
+  auto id = id_param(ctx);
+  if (!id) {
+    co_return co_await fail(ctx, id.error());
+  }
+  auto path = path_param(ctx);
+  if (!path) {
+    co_return co_await fail(ctx, path.error());
+  }
+  auto key = upload_key(ctx.query_value("sha256").value_or(""),
+                        ctx.query_value("length").value_or(""), "sha256", "length",
+                        options_.max_upload_bytes);
+  if (!key) {
+    co_return co_await fail(ctx, key.error());
+  }
+  auto offset = co_await offload(
+      ctx.blocking, [&] { return service_.upload_offset(ctx.caller, *id, *path, *key); });
+  if (!offset) {
+    co_return co_await fail(ctx, offset.error());
+  }
+  co_await ctx.exchange.send(Response::json(
+      http::status::ok, boost::json::serialize(boost::json::object{{"offset", *offset}})));
 }
 
 asio::awaitable<void> TransactionHandlers::remove_file(RequestContext& ctx) {

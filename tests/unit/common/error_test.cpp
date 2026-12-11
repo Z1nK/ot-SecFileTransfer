@@ -14,7 +14,7 @@ namespace {
 
 constexpr ErrCode kAllCodes[] = {
     ErrCode::validation,  ErrCode::auth,      ErrCode::forbidden, ErrCode::notfound,
-    ErrCode::conflict,    ErrCode::gone,      ErrCode::integrity, ErrCode::unknown_destination,
+    ErrCode::conflict,    ErrCode::resume_conflict, ErrCode::gone,      ErrCode::integrity, ErrCode::unknown_destination,
     ErrCode::unavailable, ErrCode::throttled, ErrCode::io,        ErrCode::internal,
 };
 

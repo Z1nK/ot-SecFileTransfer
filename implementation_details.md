@@ -598,42 +598,89 @@ TransactionHandlers::create(ctx)
 TransactionHandlers::upload(ctx)
 ├── id_param(ctx)    -> TransactionId::parse(params["id"])
 ├── path_param(ctx)  -> RelativePath::parse(params["path"])     // rejects "..", absolute, etc.
-├── optional header X-Checksum-SHA256 -> Sha256Digest::from_hex()
-├── offload: service_.begin_upload(caller, id, path)
+├── UploadKey{sha256, length} from X-Checksum-SHA256 + X-Upload-Length   // both required -> 400
+│     length > HandlerOptions::max_upload_bytes                          -> 400
+├── offset = X-Upload-Offset (default 0); > length -> 400
+├── Content-Length known and != length - offset                          -> 400
+├── offload: service_.begin_upload(caller, id, path, key, offset)
 │   ├── lock(id)
 │   ├── repo_.find(id)                 -> 404
 │   ├── may_write(caller, tx)          -> 403 (sent as 404)
 │   ├── require_mutable(tx.state)      -> 409 / 410
-│   ├── store_.begin_upload(id, path)
-│   │     begin_write(): open tmp/<id>-<n>.part, create Sha256 hasher
-│   │     -> storage::Upload
-│   ├── return PendingUpload(service, id, caller, upload)
+│   ├── claim_upload(id, path)         -> 409 resume_conflict if already running
+│   │     (active_uploads_, released when the PendingUpload is dropped or finished)
+│   ├── store_.begin_upload(id, path, key, offset)
+│   │     paths: partial/<sha256(path)>.part and .key
+│   │     offset 0: write .key (fsync), open .part "wb"           // starts over
+│   │     offset N: .key == key and size(.part) == N, else 409 resume_conflict;
+│   │               re-hash the N bytes into a new hasher, open .part "ab"
+│   │     -> storage::Upload (size() = N)
+│   ├── return PendingUpload(service, id, caller, slot, upload)
 │   └── (lock released here: the body can take minutes)
 │
 ├── loop:                                               // 1 MiB buffer
 │   ├── n = co_await ctx.exchange.read_body(buf)        // network -> buf
+│   │     error (connection gone) -> offload: pending->suspend()
+│   │                                (fflush + fsync; .part and .key stay), log, respond
 │   ├── n == 0 -> break
 │   └── offload: pending->write(buf[0..n])
-│         Upload::write(): fwrite to temp file + hasher.update()
+│         Upload::write(): past key.length -> 400 (discarded)
+│                          fwrite to .part + hasher.update()
 │
-├── offload: pending->finish(expected)
+├── offload: pending->finish()
 │   ├── lock(id) again
 │   ├── repo_.find(id), require_mutable(state)          // committed meanwhile? -> 409
-│   ├── upload_.commit(expected)
+│   ├── upload_.commit()
+│   │     size < key.length -> 400, bytes kept (suspend)
 │   │     Upload::finish(): fflush + fsync + fclose
-│   │                       hasher.finish(); compare to expected -> 422 integrity
+│   │                       hasher.finish(); compare to key.sha256 -> 422 integrity
 │   │                       create_directories(parent), check clashes -> 409
-│   │                       rename(tmp, transactions/<id>/files/<path>)
+│   │                       rename(.part, transactions/<id>/files/<path>), remove .key
 │   │     -> StoredFile{path, size, sha256}
+│   ├── release the (id, path) slot
 │   ├── upsert_file(tx.files, entry)                    // sorted by path, replaces same path
 │   ├── repo_.save(tx)                                  // rewrites meta.json
 │   └── blog_.record(file_added)
 └── ctx.exchange.send(201, encode_file(entry))
 ```
 
-If anything fails before `commit()`, the `Upload` destructor calls
-`discard()`, which deletes the temp file. A file in `files/` is therefore
-always complete.
+A `PendingUpload` dropped without `finish()` (the connection broke) calls
+`suspend()` from the `Upload` destructor: the bytes stay for a resume.
+A failed write, a checksum mismatch or a path clash calls `discard()`,
+which deletes `.part` and `.key`. A file in `files/` is therefore always
+complete.
+
+### 5.2a GET /transactions/{id}/uploads/{path*} (resume offset, FR-15)
+
+```
+TransactionHandlers::upload_offset(ctx)
+├── UploadKey from ?sha256=&length=                       // both required -> 400
+└── offload: service_.upload_offset(caller, id, path, key)
+    ├── lock(id), find, may_write, require_mutable      (same as begin_upload)
+    ├── upload_active(id, path)        -> 409 resume_conflict
+    └── store_.partial_offset(id, path, key)
+          no .part                -> 0
+          .key != key             -> delete .part/.key, 0   // content changed
+          else                    -> size(.part)
+-> 200 {"offset": N}
+```
+
+Partial files are removed by `commit()` (`store_.remove_partials(id)`),
+`remove_file()` (that path, unless it is being uploaded), deleting the
+transaction (the whole folder goes), and the retention sweep:
+`service.sweep_partials(partial_ttl)` -> `store_.sweep_partials()` deletes
+every `.part` whose mtime is older than `retention.partial_ttl_h`.
+
+The client side (`client::upload_files()`, used by `ftc send` and `add`):
+GET the transaction's files and skip those with the same path and SHA-256;
+for each other file, hash it, then loop: GET the offset, PUT from there.
+A retryable failure (`unavailable`, `resume_conflict`) waits 2 s, 4 s, ...
+(max 30 s) and tries again, up to `RetryOptions::retries` failures in a row;
+an attempt that got further than the one before resets the count. A 422
+rehashes the file once and starts over. `commit_transaction()` retries
+too, after asking whether the lost commit went through. ftc's HttpClient
+has a 2 min idle timeout, so a dead connection without a reset still ends
+in a retry.
 
 ### 5.3 DELETE /transactions/{id}/files/{path*}
 
@@ -791,8 +838,11 @@ Forwarder::run()                       // one worker thread, one push at a time
 │   │       GET /internal/transactions/{id} -> "open": send the files again
 │   │                                        else: only the confirmation got lost
 │   ├── for each FileEntry: PUT /internal/transactions/{id}/files/{path}
+│   │     after a 409 above: GET .../uploads/{path}?sha256=&length= first and
+│   │       seek the file to that offset: only the rest is sent (FR-15)
 │   │     body streamed from store.open_read() in 256 KiB chunks,
-│   │     X-Checksum-SHA256 = entry.sha256 (the peer checks it, NFR-6)
+│   │     X-Checksum-SHA256 = entry.sha256 (the peer checks it, NFR-6),
+│   │     X-Upload-Length = entry.size, X-Upload-Offset
 │   ├── POST /internal/transactions/{id}/commit     // peer re-hashes, logs `received`
 │   └── service.mark_delivered(id)     // committed -> delivered, blog `forwarded`
 └── on error:
@@ -874,12 +924,13 @@ sequenceDiagram
 
 ```
 <storage.root>/
-├── tmp/                               upload temp files (*.part), wiped on start
+├── tmp/                               meta/manifest temp files, wiped on start
 └── transactions/
     └── <transaction-id>/
         ├── meta.json                  full Transaction (codec: encode_meta)
         ├── manifest.json              written once on commit (encode_manifest)
-        └── files/<relative/path>      payload
+        ├── files/<relative/path>      payload
+        └── partial/<h>.part, <h>.key  uploads not finished yet (FR-15, §5.2)
 ```
 
 The in-memory `TransactionRepository::index_` is the read source for all

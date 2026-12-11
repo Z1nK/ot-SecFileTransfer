@@ -17,7 +17,8 @@ and [dev_info.md](dev_info.md) for how to add features.
 
 | Works now | Not done yet |
 |-----------|--------------|
-| create / upload / delete / commit / list / download over REST | resume of an interrupted upload (FR-15, "could") |
+| create / upload / delete / commit / list / download over REST | |
+| resume of an interrupted upload (FR-15): the server keeps what arrived, `ftc` reconnects and sends only the rest | |
 | forwarding to a peer (`bob@siteB`): pushed after commit, retried with backoff while the peer is down, `delivered` once it confirmed | |
 | TLS on/off | |
 | retention: expired transactions are deleted every `sweep_interval_s` | |
@@ -202,6 +203,7 @@ Everything else has a default. Unknown keys give a warning in the technical log.
 | `retention.default_days` | `30` | retention when the client does not set one (must be > 0) |
 | `retention.max_days` | `365` | upper limit for `retention_days` |
 | `retention.sweep_interval_s` | `3600` | how often to look for expired transactions |
+| `retention.partial_ttl_h` | `24` | an interrupted upload keeps its bytes for a resume; the sweep deletes them once nothing arrived for this many hours |
 | `[[peer]]` `name`, `host`, `port` | port `8080` | another server that transactions can be sent to |
 | `[[peer]]` `token` | — | secret this server sends to the peer |
 | `[[peer]]` `accept_token` | — | secret the peer must send to us (`Authorization: Bearer ...`) |
@@ -312,7 +314,8 @@ User requests carry either HTTP Basic auth (`curl -u user:password`) or a user t
 | `POST` | `/transactions` | create; body `{"target_user": "bob", "target_server": "", "retention_days": 30, "comment": "Q3 reports"}` (only `target_user` is required; `comment` is at most 256 characters, no control characters) |
 | `GET` | `/transactions?box=in\|out` | my incoming (default) or outgoing transactions |
 | `GET` | `/transactions/{id}` | one transaction and its state; a committed one for another server also has `forwarding` (`status` = `pending`/`retrying`/`failed`, `attempts`, times, last `error` = `unknown_destination` or `forwarding_error`) |
-| `PUT` | `/transactions/{id}/files/{path}` | upload a file (raw body). Optional header `X-Checksum-SHA256: <hex>` |
+| `PUT` | `/transactions/{id}/files/{path}` | upload a file (raw body). Required headers: `X-Checksum-SHA256: <hex>` and `X-Upload-Length: <bytes>` of the whole file. `X-Upload-Offset: N` (default 0) continues an interrupted upload: the body is then the bytes from N to the end |
+| `GET` | `/transactions/{id}/uploads/{path}?sha256=<hex>&length=<bytes>` | where to continue an interrupted upload of this content: `{"offset":N}`, `0` if there is nothing to continue |
 | `DELETE` | `/transactions/{id}/files/{path}` | remove a file (only while `open`) |
 | `POST` | `/transactions/{id}/commit` | lock the transaction |
 | `DELETE` | `/transactions/{id}` | delete my own transaction with its files, only while `open` (409 once committed) |
@@ -328,6 +331,7 @@ User requests carry either HTTP Basic auth (`curl -u user:password`) or a user t
 | 403 | `forbidden` | not your transaction; admin route called by a user who is not in `auth.admin_group` |
 | 404 | `notfound` | no such transaction or file |
 | 409 | `conflict` | change to a committed transaction |
+| 409 | `resume_conflict` | the file is being uploaded right now, or `X-Upload-Offset` is not where the stored bytes end: ask for the offset again and retry |
 | 422 | `integrity` / `unknown_destination` | checksum mismatch / unknown target user or server |
 | 429 | `throttled` | too many wrong passwords for this user or from this address; wait and retry |
 
@@ -365,6 +369,7 @@ ID=b3c18f72-...
 # 2. alice uploads files; the path after /files/ is kept as the file's folder path
 curl -u alice:alice-pw -X PUT \
   -H "X-Checksum-SHA256: $(sha256sum a.txt | cut -d' ' -f1)" \
+  -H "X-Upload-Length: $(stat -c %s a.txt)" \
   --data-binary @a.txt $U/transactions/$ID/files/report/a.txt
 
 # 3. alice commits
@@ -450,8 +455,13 @@ Notes:
   `pending`, `retrying` or `failed` as its state until it is `delivered`.
 - `ftc retry ID` tries again shortly to forward a transaction you sent to another server.
 - `get` does not overwrite existing files unless you add `--force`.
-- If an upload fails, `send` prints the id of the transaction it left `open`; finish it with
-  `add` and `commit`, or remove it with `ftc delete ID`.
+- If the connection breaks, `send`, `add` and `commit` try again, up to `--retries N` times in a
+  row (default 5, waiting 2 s, 4 s, 8 s, ... up to 30 s). An upload continues where it
+  stopped: only the rest of the file is sent. A connection where nothing moves for 2 minutes
+  counts as broken.
+- If `send` gives up, it prints the id of the transaction it left `open`; finish it with
+  `ftc add ID PATH...` (files already there are skipped, a cut-off file is continued) and
+  `ftc commit ID`, or remove it with `ftc delete ID`.
 - `ftc delete ID` deletes a transaction you created, with its files, while it is still `open`;
   after `commit` it fails with `conflict` (only an admin can delete it then).
 - `add` replaces a file already in the transaction under the same path. `add` and `rm` only
@@ -605,9 +615,10 @@ With the server running and the flow above done, these should hold:
 
 | Check | Command | Expected |
 |-------|---------|----------|
-| committed is immutable | `curl -u alice:alice-pw -X PUT --data-binary @a.txt $U/transactions/$ID/files/b.txt` | `409` `conflict` |
+| committed is immutable | `curl -u alice:alice-pw -X PUT -H "X-Checksum-SHA256: $(sha256sum a.txt \| cut -d' ' -f1)" -H "X-Upload-Length: $(stat -c %s a.txt)" --data-binary @a.txt $U/transactions/$ID/files/b.txt` | `409` `conflict` |
 | wrong password | `curl -u bob:wrong $U/transactions` | `401` `auth` |
 | path traversal | `curl -u alice:alice-pw -X PUT --data-binary @a.txt "$U/transactions/$ID/files/..%2Fx"` | `400` `validation` |
+| missing headers | upload without `X-Checksum-SHA256` or `X-Upload-Length` | `400` `validation` |
 | bad checksum | upload with `-H "X-Checksum-SHA256: 0000...0000"` (64 zeros) | `422` `integrity` |
 | other user's transaction | a third user requests `$U/transactions/$ID` | `404` (the server does not reveal that it exists) |
 | downloaded file is intact | `sha256sum a.txt` | same as `X-Checksum-SHA256` from the download |
@@ -616,11 +627,13 @@ With the server running and the flow above done, these should hold:
 
 ```
 <storage.root>/
-├── tmp/                         # uploads in progress, cleaned on restart
+├── tmp/                         # meta.json/manifest.json being written, cleaned on restart
 ├── transactions/<id>/
 │   ├── meta.json                # sender, target, state, times
 │   ├── manifest.json            # after commit: files, sizes, sha256
-│   └── files/<relative/path>    # the files
+│   ├── files/<relative/path>    # the files
+│   └── partial/                 # uploads not finished yet; kept across restarts,
+│                                # deleted on commit or after retention.partial_ttl_h
 └── logs/
     ├── business.log             # tx_created, file_added, committed, downloaded, ...
     └── technical.log

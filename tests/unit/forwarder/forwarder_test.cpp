@@ -215,7 +215,10 @@ protected:
 
   static void upload(TransactionService& svc, const Caller& who, const TransactionId& id,
                      const std::string& path, std::string_view content) {
-    auto up = svc.begin_upload(who, id, RelativePath::parse(path).value());
+    auto up = svc.begin_upload(
+        who, id, RelativePath::parse(path).value(),
+        confide::storage::UploadKey{.sha256 = confide::common::Sha256::of(content).value(),
+                                    .length = content.size()});
     ASSERT_TRUE(up.has_value()) << up.error().detail;
     ASSERT_TRUE(up->write(content).has_value());
     ASSERT_TRUE(up->finish().has_value());
@@ -303,6 +306,29 @@ TEST_F(ForwarderTest, RetryCompletesAnInterruptedPush) {
   EXPECT_EQ(state_on_a(tx.id), State::delivered);
   EXPECT_EQ(read_on_b(tx.id, "a.txt"), "hello");
   EXPECT_EQ(read_on_b(tx.id, "b.txt"), "world");
+}
+
+// FR-15: the peer kept part of a file from a push that broke off; the next
+// push sends only the rest.
+TEST_F(ForwarderTest, RetryContinuesAPartialFile) {
+  const std::string big(300'000, 'y');
+  const auto tx = send({{"big.bin", big}});
+  receive_on_b(tx);
+  {
+    auto up = site_b_->service
+                  .begin_upload(peer_a_, tx.id, RelativePath::parse("big.bin").value(),
+                                confide::storage::UploadKey{
+                                    .sha256 = confide::common::Sha256::of(big).value(),
+                                    .length = big.size()})
+                  .value();
+    ASSERT_TRUE(up.write(std::string_view(big).substr(0, 100'000)).has_value());
+  }  // the connection broke: site B keeps 100000 bytes
+
+  const auto res = forwarder_->push(tx.id);
+  ASSERT_TRUE(res.has_value()) << res.error().detail;
+  EXPECT_TRUE(lines_->contains("big.bin: resuming at byte 100000 of 300000"));
+  EXPECT_EQ(state_on_a(tx.id), State::delivered);
+  EXPECT_EQ(read_on_b(tx.id, "big.bin"), big);
 }
 
 TEST_F(ForwarderTest, RetryAfterALostConfirmationOnlyMarksDelivered) {

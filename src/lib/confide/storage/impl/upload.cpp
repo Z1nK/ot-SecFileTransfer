@@ -34,25 +34,40 @@ Upload::Upload(detail::FilePtr file, Sha256 hasher, fs::path tmp_path, fs::path 
     , final_path_(std::move(final_path))
     , path_(std::move(path)) {}
 
+Upload::Upload(detail::FilePtr file, Sha256 hasher, fs::path tmp_path, fs::path final_path,
+               RelativePath path, fs::path key_path, UploadKey key, std::uint64_t size)
+    : file_(std::move(file))
+    , hasher_(std::move(hasher))
+    , tmp_path_(std::move(tmp_path))
+    , final_path_(std::move(final_path))
+    , path_(std::move(path))
+    , key_path_(std::move(key_path))
+    , key_(key)
+    , size_(size) {}
+
 Upload::Upload(Upload&& other) noexcept
     : file_(std::move(other.file_))
     , hasher_(std::move(other.hasher_))
     , tmp_path_(std::move(other.tmp_path_))
     , final_path_(std::move(other.final_path_))
     , path_(std::move(other.path_))
+    , key_path_(std::move(other.key_path_))
+    , key_(other.key_)
     , size_(other.size_)
     , done_(std::exchange(other.done_, true)) {}
 
 Upload& Upload::operator=(Upload&& other) noexcept {
   if (this != &other) {
     if (!done_) {
-      discard();
+      (void)suspend();
     }
     file_ = std::move(other.file_);
     hasher_ = std::move(other.hasher_);
     tmp_path_ = std::move(other.tmp_path_);
     final_path_ = std::move(other.final_path_);
     path_ = std::move(other.path_);
+    key_path_ = std::move(other.key_path_);
+    key_ = other.key_;
     size_ = other.size_;
     done_ = std::exchange(other.done_, true);
   }
@@ -61,7 +76,7 @@ Upload& Upload::operator=(Upload&& other) noexcept {
 
 Upload::~Upload() {
   if (!done_) {
-    discard();
+    (void)suspend();
   }
 }
 
@@ -70,6 +85,25 @@ void Upload::discard() noexcept {
   file_.reset();
   std::error_code ec;
   fs::remove(tmp_path_, ec);
+  if (!key_path_.empty()) {
+    fs::remove(key_path_, ec);
+  }
+}
+
+Result<void> Upload::suspend() {
+  if (done_) {
+    return {};
+  }
+  if (!key_) {
+    discard();
+    return {};
+  }
+  done_ = true;
+  // What got to disk stays: the next attempt asks for the offset, which is
+  // the file's size, so a short flush only means a few bytes sent again.
+  auto synced = sync_file(file_.get(), path_.str());
+  file_.reset();
+  return synced;
 }
 
 Result<void> Upload::write(ByteSpan chunk) {
@@ -78,6 +112,12 @@ Result<void> Upload::write(ByteSpan chunk) {
   }
   if (chunk.empty()) {
     return {};
+  }
+  if (key_ && chunk.size() > key_->length - size_) {
+    discard();
+    return fail(ErrCode::validation,
+                std::format("storage: '{}' is longer than the declared {} bytes", path_.str(),
+                            key_->length));
   }
   if (std::fwrite(chunk.data(), 1, chunk.size(), file_.get()) != chunk.size()) {
     const auto ec = last_errno();
@@ -100,7 +140,14 @@ Result<StoredFile> Upload::commit(const std::optional<Sha256Digest>& expected) {
   if (done_) {
     return finished();
   }
-  auto result = finish(expected);
+  if (key_ && size_ != key_->length) {
+    // The body ended early but cleanly: keep what came for a later attempt.
+    (void)suspend();
+    return fail(ErrCode::validation,
+                std::format("storage: '{}' is incomplete: {} of {} bytes", path_.str(), size_,
+                            key_->length));
+  }
+  auto result = finish(key_ ? std::optional{key_->sha256} : expected);
   if (!result) {
     discard();
   }
@@ -140,6 +187,9 @@ Result<StoredFile> Upload::finish(const std::optional<Sha256Digest>& expected) {
     return io_error("rename", path_.str(), ec);
   }
   done_ = true;
+  if (!key_path_.empty()) {
+    fs::remove(key_path_, ec);  // best effort: a key without its .part is ignored
+  }
   return StoredFile{.path=path_, .size=size_, .sha256=digest};
 }
 

@@ -12,6 +12,8 @@
 #include <boost/optional.hpp>
 
 #include <format>
+#include <memory>
+#include <string>
 #include <utility>
 
 // The client is split over net/client/: io (constants, errors),
@@ -143,17 +145,43 @@ Result<std::string> HttpClient::call(http::verb method, std::string_view target,
 }
 
 Result<std::string> HttpClient::upload(std::string_view target, const std::filesystem::path& file,
-                                       const common::Sha256Digest& sha256) {
-  return with_relogin<std::string>([&] {
+                                       const UploadRange& range) {
+  if (range.offset > range.length) {
+    return fail(ErrCode::internal, "upload offset past the end of the file");
+  }
+  // Opened again for each attempt (a relogin sends the body once more).
+  return with_relogin<std::string>([&]() -> Result<std::string> {
+    auto in = std::make_shared<beast::file>();
+    beast::error_code ec;
+    in->open(utf8_path(file).c_str(), beast::file_mode::scan, ec);
+    if (!ec) {
+      in->seek(range.offset, ec);
+    }
+    if (ec) {
+      return fail(ErrCode::io, std::format("{}: {}", file.string(), ec.message()));
+    }
+    BodySource source{
+        .size = range.length - range.offset,
+        .read = [in, name = file.string()](std::span<std::byte> buf) -> Result<std::size_t> {
+          beast::error_code rec;
+          const auto n = in->read(buf.data(), buf.size(), rec);
+          if (rec) {
+            return fail(ErrCode::io, std::format("{}: {}", name, rec.message()));
+          }
+          if (n == 0) {
+            return fail(ErrCode::io, std::format("{}: shorter than when it was hashed", name));
+          }
+          return n;
+        },
+    };
     return impl_->exchange<std::string>([&](auto& stream) -> Result<std::string> {
-      auto req = impl_->make_request<http::file_body>(http::verb::put, target);
+      auto req = impl_->make_request<SourceBody>(http::verb::put, target);
       req.set(http::field::content_type, "application/octet-stream");
-      req.set(kChecksumHeader, sha256.to_hex());
-      beast::error_code ec;
-      req.body().open(utf8_path(file).c_str(), beast::file_mode::scan, ec);
-      if (ec) {
-        return fail(ErrCode::io, std::format("{}: {}", file.string(), ec.message()));
-      }
+      req.set(kChecksumHeader, range.sha256.to_hex());
+      req.set(kUploadLengthHeader, std::to_string(range.length));
+      req.set(kUploadOffsetHeader, std::to_string(range.offset));
+      req.body().source = source;  // a copy: shares the file, which a retry before
+                                   // any byte went out has not moved
       req.prepare_payload();
       return impl_->roundtrip(stream, req);
     });
@@ -161,11 +189,13 @@ Result<std::string> HttpClient::upload(std::string_view target, const std::files
 }
 
 Result<std::string> HttpClient::upload(std::string_view target, BodySource source,
-                                       const common::Sha256Digest& sha256) {
+                                       const UploadRange& range) {
   return impl_->exchange<std::string>([&](auto& stream) -> Result<std::string> {
     auto req = impl_->make_request<SourceBody>(http::verb::put, target);
     req.set(http::field::content_type, "application/octet-stream");
-    req.set(kChecksumHeader, sha256.to_hex());
+    req.set(kChecksumHeader, range.sha256.to_hex());
+    req.set(kUploadLengthHeader, std::to_string(range.length));
+    req.set(kUploadOffsetHeader, std::to_string(range.offset));
     req.body().source = std::move(source);
     req.prepare_payload();
     return impl_->roundtrip(stream, req);

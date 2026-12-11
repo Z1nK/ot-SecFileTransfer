@@ -132,7 +132,7 @@ Rule: dependencies point downward only. `transaction` and `storage` know nothing
 | `config` | `Config` struct, file parser (JSON or TOML), validation | Loads server name, port, storage dir, users, TLS flag, default retention, peer list. | NFR-8 |
 | `logging` | `TechLogger` (levels, rotation), `BusinessLogger` (JSON lines), sinks | Two separate log files. Business events: created, file added/removed, committed, forwarded, downloaded, expired. | FR-8 |
 | `auth` | `IUserDirectory` (`LocalDirectory` from config, or `LdapDirectory` when built with `WITH_LDAP`, picked by `auth.provider`), password hash check, token issue/verify, `Principal` | Who is calling, which names are valid targets and who is in a group. Peer servers authenticate with a shared peer token. | FR-5, NFR-7 |
-| `storage` | `FileStore` (open/write/read/delete streams), atomic rename, disk layout | Writes uploads to `tmp/` in chunks while hashing, then moves the file into the transaction folder. Never holds a whole file in RAM. | FR-6, FR-7, NFR-4, NFR-6 |
+| `storage` | `FileStore` (open/write/read/delete streams), atomic rename, disk layout | Writes uploads to the transaction's `partial/` folder in chunks while hashing, then moves the file into `files/`. An interrupted upload keeps its bytes there for a resume. Never holds a whole file in RAM. | FR-6, FR-7, FR-15, NFR-4, NFR-6 |
 | `transaction` | `Transaction`, `FileEntry`, `State` enum, `TransactionService`, `TransactionRepository` (files on disk) | Business rules: only `open` transactions accept changes; commit verifies checksums, writes the manifest, and locks the transaction. Access rules (sender vs target). | FR-1..4, FR-12, FR-13 |
 | `api` | `HttpServer` (Asio/Beast, thread pool), `Router`, handlers, JSON (de)serialisation, TLS context | Translates HTTP to service calls and errors to status codes. Streams request and response bodies. | FR-1..4, FR-11, NFR-3 |
 | `net` | `HttpClient` (Beast, optional TLS), streamed file upload and download helpers | Client-side HTTP used by both `forwarder` and `ftc`. Reads and writes files in chunks. | FR-7, FR-11, FR-14 |
@@ -227,7 +227,8 @@ sequenceDiagram
 | POST | `/transactions` | Create (body: `target_user`, `target_server`, `retention_days`, `comment`) |
 | GET | `/transactions?box=in\|out` | List my incoming or outgoing transactions |
 | GET | `/transactions/{id}` | Details and state |
-| PUT | `/transactions/{id}/files/{path}` | Upload a file (streamed body, header `X-Checksum-SHA256`) |
+| PUT | `/transactions/{id}/files/{path}` | Upload a file (streamed body; headers `X-Checksum-SHA256` and `X-Upload-Length` of the whole file, `X-Upload-Offset` to continue an interrupted upload) |
+| GET | `/transactions/{id}/uploads/{path}?sha256=&length=` | Where to continue an interrupted upload of this content (`{"offset":N}`) |
 | DELETE | `/transactions/{id}/files/{path}` | Remove a file (open only) |
 | POST | `/transactions/{id}/commit` | Make immutable |
 | GET | `/transactions/{id}/files` | List files with sizes and checksums |
@@ -236,25 +237,31 @@ sequenceDiagram
 | DELETE | `/auth/token` | Log out: revoke the presented user token |
 | POST/PUT | `/internal/transactions/...` | Server-to-server push (peer token only) |
 | GET | `/internal/transactions/{id}` | State of a pushed transaction, so a retried push can resume (peer token only) |
+| GET | `/internal/transactions/{id}/uploads/{path}` | Where a retried push continues a file (peer token only) |
 | * | `/admin/...` | Administration for members of `auth.admin_group`: all transactions (metadata only), delete, retention, status, sessions, business log. Own admin token (`POST /admin/token`); group membership checked on every request |
 
 ## 9. On-Disk Layout
 
 ```
 <storage_dir>/
-├── tmp/                          # uploads in progress (deleted on restart)
+├── tmp/                          # meta.json/manifest.json being written (deleted on restart)
 └── transactions/
     └── <transaction-id>/
         ├── meta.json             # sender, target user/server, state, created, retention
         ├── manifest.json         # after commit: file list, sizes, sha256
-        └── files/
-            └── <relative/path>   # payload
+        ├── files/
+        │   └── <relative/path>   # payload
+        └── partial/              # uploads not finished yet (FR-15)
+            ├── <h>.part          # bytes received so far (<h> = SHA-256 of the path)
+            └── <h>.key           # SHA-256 and size of the whole file
 <log_dir>/
 ├── technical.log
 └── business.log
 ```
 
-Metadata is plain JSON on disk (no database) to keep dependencies minimal. Files are moved from `tmp/` with an atomic rename, so an interrupted upload never leaves a partial file in a transaction (NFR-6).
+Metadata is plain JSON on disk (no database) to keep dependencies minimal. Files are moved from `partial/` to `files/` with an atomic rename once their SHA-256 matches, so an interrupted upload never leaves a partial file in a transaction (NFR-6).
+
+An interrupted upload keeps its bytes in `partial/` (FR-15). A new upload of the same path continues there only if it declares the same SHA-256 and size; otherwise the bytes are dropped and it starts at 0, so a file changed on the client side is never mixed with the old bytes. `partial/` is kept across restarts and goes away on commit, with the transaction, when the file is removed, or after `retention.partial_ttl_h` without new bytes.
 
 ## 10. Threading Model
 
@@ -324,7 +331,7 @@ flowchart BT
 | 1 | `common` | — | everything | `Error` / `expected` first (other modules return it), then ids, time, path sanitizer, `Sha256`. |
 | 2a | `config` | `common` | `auth`, `main` | Loads everything else's settings; start with the fields you need now and add later. |
 | 2b | `logging` | `common` | `transaction`, `api`, `forwarder`, `retention` | Technical logger first, business logger before `transaction`. |
-| 2c | `storage` | `common` | `transaction`, `api`, `forwarder`, `retention` | Streamed write to `tmp/` with hashing, atomic rename, streamed read. Unit-testable alone. |
+| 2c | `storage` | `common` | `transaction`, `api`, `forwarder`, `retention` | Streamed write to `partial/` with hashing, resume, atomic rename, streamed read. Unit-testable alone. |
 | 2d | `net` | `common` | `client`, `forwarder` | Not needed until level 3; can be postponed until `api` exists, so it can be tested against a real server. |
 | 3a | `auth` | `config`, `common` | `api` | User store from config, password check, peer token. |
 | 3b | `transaction` | `storage`, `logging`, `common` | `api`, `forwarder`, `retention` | Inside the module: model and `State` → state machine → repository (`meta.json`, `manifest.json`) → `TransactionService` (locks, access rules). The core of the project. |

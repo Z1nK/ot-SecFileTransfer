@@ -24,6 +24,8 @@ using common::Error;
 
 constexpr std::string_view kDefaultPort = "8080";
 constexpr std::string_view kChecksumHeader = "X-Checksum-SHA256";
+constexpr std::string_view kUploadLengthHeader = "X-Upload-Length";
+constexpr std::string_view kUploadOffsetHeader = "X-Upload-Offset";
 
 // Limit for JSON and error bodies; file bodies have none.
 constexpr std::uint64_t kMaxReplyBytes = std::uint64_t{16} << 20;
@@ -34,6 +36,11 @@ constexpr std::size_t kSourceChunkBytes = std::size_t{256} << 10;
 // Connection attempts per request, and the wait before the second one
 // (doubled before the third).
 constexpr int kConnectAttempts = 3;
+
+// How long to wait for the server's answer once sending the request failed
+// (it may have answered early, e.g. 401 to an upload), and for the TLS
+// close_notify exchange at the end of a request.
+constexpr std::chrono::milliseconds kReplyAfterWriteError{5000};
 constexpr std::chrono::milliseconds kConnectRetryDelay{100};
 
 inline std::unexpected<Error> fail(ErrCode code, std::string detail) {

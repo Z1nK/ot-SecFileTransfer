@@ -69,6 +69,25 @@ using detail::last_errno;
 
 // --- Download ---------------------------------------------------------------
 
+Result<void> Download::seek(std::uint64_t offset) {
+  if (!file_) {
+    return detail::fail(ErrCode::internal, "storage: seek after move");
+  }
+  if (offset > size_) {
+    return detail::fail(ErrCode::validation,
+                        std::format("storage: offset {} is past the end ({} bytes)", offset, size_));
+  }
+#ifdef _WIN32
+  const int rc = ::_fseeki64(file_.get(), static_cast<long long>(offset), SEEK_SET);
+#else
+  const int rc = ::fseeko(file_.get(), static_cast<off_t>(offset), SEEK_SET);
+#endif
+  if (rc != 0) {
+    return io_error("seek", "download", last_errno());
+  }
+  return {};
+}
+
 Result<std::size_t> Download::read(std::span<std::byte> buf) {
   if (!file_) {
     return detail::fail(ErrCode::internal, "storage: read after move");

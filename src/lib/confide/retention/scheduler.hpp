@@ -13,6 +13,7 @@ namespace confide::retention {
 struct SweepResult {
   std::size_t expired = 0;  // deleted with their files
   std::size_t failed = 0;   // expire() returned an error; retried next sweep
+  std::size_t partials = 0; // interrupted uploads deleted after partial_ttl (FR-15)
 };
 
 // FR-9: deletes transactions whose expires_at has passed (Architecture §4,
@@ -21,11 +22,13 @@ struct SweepResult {
 //
 // The work itself is in TransactionService::list_expired() and expire();
 // a failed expire() leaves the transaction `expired` and is tried again on
-// the next sweep.
+// the next sweep. Each sweep also deletes the bytes of interrupted uploads
+// that were not resumed within `partial_ttl` (sweep_partials()).
 class RetentionScheduler {
 public:
   RetentionScheduler(transaction::TransactionService& service, logging::TechLog& tlog,
-                     std::chrono::seconds interval);
+                     std::chrono::seconds interval,
+                     std::chrono::seconds partial_ttl = std::chrono::hours{24});
   ~RetentionScheduler();  // stop()
 
   RetentionScheduler(const RetentionScheduler&) = delete;
@@ -49,6 +52,7 @@ private:
   transaction::TransactionService& service_;
   logging::TechLog& tlog_;
   std::chrono::seconds interval_;
+  std::chrono::seconds partial_ttl_;
 
   std::mutex mu_;
   std::condition_variable cv_;

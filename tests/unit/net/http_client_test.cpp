@@ -18,6 +18,7 @@ using confide::common::Sha256Digest;
 using confide::net::BodySource;
 using confide::net::HttpClient;
 using confide::net::ServerUrl;
+using confide::net::UploadRange;
 using confide::net::url_encode_path;
 
 namespace asio = boost::asio;
@@ -133,7 +134,8 @@ TEST(HttpClient, UploadReturnsTheSourceError) {
         return std::unexpected(Error::make(ErrCode::io, "disk on fire"));
       },
   };
-  const auto res = client.upload("/x", std::move(source), Sha256Digest{Sha256Digest::Bytes{}});
+  const auto res = client.upload("/x", std::move(source),
+                                   UploadRange{.sha256 = Sha256Digest{Sha256Digest::Bytes{}}, .length = 100});
   ASSERT_FALSE(res.has_value());
   EXPECT_EQ(res.error().code, ErrCode::io);
   EXPECT_EQ(res.error().detail, "disk on fire");
@@ -148,7 +150,8 @@ TEST(HttpClient, UploadFailsWhenTheSourceEndsEarly) {
       .size = 100,
       .read = [](std::span<std::byte>) -> Result<std::size_t> { return 0; },
   };
-  const auto res = client.upload("/x", std::move(source), Sha256Digest{Sha256Digest::Bytes{}});
+  const auto res = client.upload("/x", std::move(source),
+                                   UploadRange{.sha256 = Sha256Digest{Sha256Digest::Bytes{}}, .length = 100});
   ASSERT_FALSE(res.has_value());
   EXPECT_EQ(res.error().code, ErrCode::io);
 }

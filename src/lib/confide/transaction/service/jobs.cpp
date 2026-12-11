@@ -110,4 +110,10 @@ Result<void> TransactionService::expire(const common::TransactionId& id) {
   return destroy(id, BizEventType::expired, Caller{.name = "system", .is_peer = false});
 }
 
+Result<std::size_t> TransactionService::sweep_partials(std::chrono::seconds max_idle) {
+  // No transaction lock: an upload that is running writes, so its file is
+  // never that old, and the request timeout ends one that stalls.
+  return store_.sweep_partials(max_idle);
+}
+
 }  // namespace confide::transaction
