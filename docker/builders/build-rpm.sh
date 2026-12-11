@@ -11,6 +11,12 @@
 #       --skip-install    skip the install test on a clean rockylinux image
 #       --rebuild-image   rebuild the builder image without the docker cache
 #   -h, --help
+#
+# Environment:
+#   EXTRA_CA_CERTS  space-separated PEM CA files to trust in the containers
+#                   (needed behind TLS-inspecting proxies). Default: the host's
+#                   /usr/local/share/ca-certificates/*.crt and
+#                   /etc/pki/ca-trust/source/anchors/*. Set to "" for none.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,7 +29,7 @@ INSTALL_TEST=1
 NO_CACHE=()
 TARGETS=()
 
-usage() { sed -n '2,15s/^# \{0,1\}//p' "$0"; }
+usage() { sed -n '2,19s/^# \{0,1\}//p' "$0"; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -47,6 +53,21 @@ if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 1
 fi
 
+# Private build context: the Dockerfile plus the CA certs to trust, so that
+# dnf, git and vcpkg downloads work behind a TLS-inspecting proxy.
+CONTEXT_DIR="$(mktemp -d)"
+trap 'rm -rf "$CONTEXT_DIR"' EXIT
+cp "$SCRIPT_DIR/Dockerfile.rpm" "$CONTEXT_DIR/"
+mkdir -p "$CONTEXT_DIR/certs"
+if [[ -z "${EXTRA_CA_CERTS+x}" ]]; then
+  EXTRA_CA_CERTS="$(ls /usr/local/share/ca-certificates/*.crt \
+                       /etc/pki/ca-trust/source/anchors/* 2>/dev/null || true)"
+fi
+for cert in $EXTRA_CA_CERTS; do
+  echo "==> trusting extra CA: $cert"
+  cp "$cert" "$CONTEXT_DIR/certs/"
+done
+
 # Tracked + untracked-but-not-ignored files: the actual code, without build/,
 # .cache/, dist/ and other ignored stuff. Deleted tracked files are skipped.
 source_tarball() {
@@ -67,7 +88,7 @@ build_el() {
   docker build "${NO_CACHE[@]}" \
     --build-arg BASE_IMAGE="almalinux:$el" \
     --build-arg DEVEL_REPO="$devel_repo" \
-    -t "$image" -f "$SCRIPT_DIR/Dockerfile.rpm" "$SCRIPT_DIR"
+    -t "$image" -f "$CONTEXT_DIR/Dockerfile.rpm" "$CONTEXT_DIR"
 
   rm -rf "$out"
   mkdir -p "$out"
@@ -132,7 +153,11 @@ build_el() {
 
   if [[ "$INSTALL_TEST" == 1 ]]; then
     echo "==> [EL$el] install test on rockylinux:$el"
-    docker run --rm -v "$out:/rpms:ro" "rockylinux:$el" bash -euo pipefail -c '
+    docker run --rm -v "$out:/rpms:ro" -v "$CONTEXT_DIR/certs:/certs:ro" \
+      "rockylinux:$el" bash -euo pipefail -c '
+      if compgen -G "/certs/*" >/dev/null; then
+        cp /certs/* /etc/pki/ca-trust/source/anchors/ && update-ca-trust
+      fi
       # As on a headless VM: everything but the desktop integration, which
       # must then be absent.
       dnf -y install $(ls /rpms/*.rpm | grep -v nautilus)

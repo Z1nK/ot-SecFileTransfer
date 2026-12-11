@@ -508,6 +508,64 @@ dpkg-deb -c confide-client_*.deb | grep ftc.toml         # -rw-r--r-- ./etc/ftc/
 dpkg-deb --ctrl-tarfile confide-client_*.deb | tar -xO ./conffiles
 ```
 
+### Building RPMs with Docker
+
+[docker/builders/build-rpm.sh](docker/builders/build-rpm.sh) builds the RPMs
+for EL8 and EL9 in Docker. It does what the `build-rpm` / `test-rpm` jobs in
+[.github/workflows/release.yaml](.github/workflows/release.yaml) do, but from
+your working tree, so uncommitted and untracked (not ignored) files are
+included. All you need is Docker; no RPM toolchain on the host.
+
+```sh
+docker/builders/build-rpm.sh                     # EL8 and EL9, version from CMakeLists.txt
+docker/builders/build-rpm.sh 9                   # EL9 only
+docker/builders/build-rpm.sh -v 1.2.3 8          # EL8, package version 1.2.3
+docker/builders/build-rpm.sh --skip-tests --skip-install 9   # quickest
+docker/builders/build-rpm.sh --help
+```
+
+| Option | Effect |
+|---|---|
+| `8`, `9`, `all` | target EL release(s); default `all` |
+| `-v`, `--version X.Y.Z` | package version; default `APP_VERSION` from [CMakeLists.txt](CMakeLists.txt) |
+| `--skip-tests` | do not run `ctest` in the builder |
+| `--skip-install` | skip the install test on a clean `rockylinux:N` image |
+| `--rebuild-image` | rebuild the builder image without the Docker cache |
+
+For each EL release the script:
+
+1. Builds the builder image `confide-rpm-builder:elN` from
+   [docker/builders/Dockerfile.rpm](docker/builders/Dockerfile.rpm)
+   (AlmaLinux base, with `powertools` on EL8 and `crb` on EL9).
+2. Streams the source into a container and runs the `x64-release-linux`
+   preset, `ctest`, and `cpack -G RPM`. vcpkg caches are kept in the Docker
+   volume `confide-vcpkg-cache-elN`, so dependencies are compiled only on the
+   first run.
+3. Checks the packages: all four exist, `confide-client` has no desktop
+   files, and nothing depends on a shared Boost library.
+4. Copies the RPMs to `dist/elN/` (owned by you; the folder is emptied first):
+   `confide`, `confide-utils`, `confide-client` (x86_64) and
+   `confide-client-nautilus` (noarch).
+5. Install-tests them on a clean `rockylinux:N`: first without the Nautilus
+   integration, as on a headless VM, then with it.
+
+Behind a TLS-inspecting proxy, the containers must trust the proxy's CA for
+`dnf`, `git clone` and vcpkg downloads. The script copies the host's
+`/usr/local/share/ca-certificates/*.crt` and
+`/etc/pki/ca-trust/source/anchors/*` into the builder image and into the
+install-test container. To choose other files, set `EXTRA_CA_CERTS` to a
+space-separated list of PEM files; set it to `""` to trust none:
+
+```sh
+EXTRA_CA_CERTS="$HOME/certs/proxy-ca.pem" docker/builders/build-rpm.sh 9
+```
+
+The certs are baked into `confide-rpm-builder:elN`. Docker rebuilds the image
+from that layer on when they change.
+
+To start the vcpkg build over, remove the cache volume:
+`docker volume rm confide-vcpkg-cache-el9`.
+
 ---
 
 ## 4. Reuse the LDAP library in another project

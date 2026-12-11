@@ -77,6 +77,10 @@ Optional: `cmake --install build` copies `confide-server` and `confide-passwd` t
 config to `/etc/confide`; add `-DCONFIDE_CONFIG_DIR=etc/confide` to the configure command to
 keep it under `install/` instead.
 
+To build the `.rpm` packages for Rocky/Alma Linux 8 and 9 with Docker only, run
+`docker/builders/build-rpm.sh [8|9|all]`. The packages go to `dist/elN/`. See
+[Building RPMs with Docker](dev_info.md#building-rpms-with-docker).
+
 ### Installing the package
 
 The `confide` package (`.deb` or `.rpm`) installs:

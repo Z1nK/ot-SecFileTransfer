@@ -6,6 +6,11 @@ FROM ${BASE_IMAGE}
 
 ARG DEVEL_REPO=crb
 
+# Extra CA certs from the host (build-rpm.sh puts them in certs/; may be empty),
+# trusted before anything is downloaded.
+COPY certs/ /etc/pki/ca-trust/source/anchors/
+RUN update-ca-trust
+
 # --allowerasing: EL9 images ship curl-minimal, which conflicts with curl.
 RUN dnf -y install dnf-plugins-core \
  && dnf config-manager --set-enabled ${DEVEL_REPO} \
