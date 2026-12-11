@@ -51,6 +51,16 @@ struct ClientOptions {
   std::string user_agent = "confide";
 };
 
+// What an upload sends (FR-15): the whole file is `length` bytes with
+// SHA-256 `sha256`, and this request carries the bytes from `offset` to the
+// end. The server continues an interrupted upload of the same content at
+// the offset it reports (GET .../uploads/{path}).
+struct UploadRange {
+  common::Sha256Digest sha256;
+  std::uint64_t length = 0;
+  std::uint64_t offset = 0;
+};
+
 // A request body pulled in chunks, for upload() from something that is not
 // a plain file. `read` fills the buffer and returns how many bytes it wrote;
 // it must deliver exactly `size` bytes in total.
@@ -106,16 +116,19 @@ public:
   Result<std::string> call(boost::beast::http::verb method, std::string_view target,
                            std::string json = {});
 
-  // PUT `file` as the body, streamed, with its digest in X-Checksum-SHA256.
-  // Returns the response body (the stored file entry).
+  // PUT the bytes of `file` from range.offset to the end, streamed, with
+  // X-Checksum-SHA256, X-Upload-Length and X-Upload-Offset from `range`.
+  // Returns the response body (the stored file entry). `io` if the file
+  // can't be read or is shorter than range.length.
   Result<std::string> upload(std::string_view target, const std::filesystem::path& file,
-                             const common::Sha256Digest& sha256);
+                             const UploadRange& range);
 
-  // Same, with the body pulled from `source`. Not retried after a relogin,
-  // since the source can't be rewound; an error from `source` itself is
-  // returned as it is.
+  // Same, with the body pulled from `source`, which must deliver
+  // range.length - range.offset bytes. Not retried after a relogin, since
+  // the source can't be rewound; an error from `source` itself is returned
+  // as it is.
   Result<std::string> upload(std::string_view target, BodySource source,
-                             const common::Sha256Digest& sha256);
+                             const UploadRange& range);
 
   // GET `target` and stream the body into `out` (created or truncated).
   Result<void> download(std::string_view target, const std::filesystem::path& out);

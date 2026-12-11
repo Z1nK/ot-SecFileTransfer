@@ -12,7 +12,9 @@
 #include <boost/beast/ssl.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -58,12 +60,16 @@ struct HttpClient::Impl {
     return result;
   }
 
+  // While set, replaces options.io_timeout for arm().
+  std::optional<std::chrono::milliseconds> timeout_override;
+
   // Sets the deadline for the next operation on `stream`.
   template <class Stream>
   void arm(Stream& stream) const {
     auto& layer = beast::get_lowest_layer(stream);
-    if (options.io_timeout.count() > 0) {
-      layer.expires_after(options.io_timeout);
+    const auto timeout = timeout_override.value_or(options.io_timeout);
+    if (timeout.count() > 0) {
+      layer.expires_after(timeout);
     } else {
       layer.expires_never();
     }
@@ -152,7 +158,14 @@ struct HttpClient::Impl {
 
     beast::flat_buffer buf;
     http::response_parser<http::string_body> parser;
+    // After a failed write, an answer the server sent early is already on
+    // its way; don't wait the whole io_timeout for one. After a reset the
+    // read may never complete on its own, and a retry waits for this.
+    if (write_ec) {
+      timeout_override = kReplyAfterWriteError;
+    }
     auto reply = finish_reply(stream, buf, parser);
+    timeout_override.reset();
     if (write_ec && (reply || reply.error().code == ErrCode::unavailable)) {
       return op_error("send", write_ec);
     }
@@ -226,9 +239,15 @@ struct HttpClient::Impl {
     }
     reached = true;
     auto res = fn(stream);
-    // The server may just close; nothing to do about an error here.
-    arm(stream);
-    run([&](auto handler) { stream.async_shutdown(std::move(handler)); });
+    // The server may just close; nothing to do about an error here. Not on
+    // a connection that already broke: the close_notify exchange can't
+    // complete there, and only the deadline would end it.
+    if (res || res.error().code != ErrCode::unavailable) {
+      timeout_override = kReplyAfterWriteError;
+      arm(stream);
+      run([&](auto handler) { stream.async_shutdown(std::move(handler)); });
+      timeout_override.reset();
+    }
     return res;
   }
 };
