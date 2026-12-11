@@ -19,14 +19,16 @@ constexpr std::string_view kCommands = R"(Commands:
   logout                end the session on the server and delete the token
   send --to USER[@SERVER] [--retention DAYS] [--comment TEXT] PATH...
                         create a transaction, upload the files and folders,
-                        commit
+                        commit; reconnects if the connection breaks and
+                        continues an upload where it stopped (--retries N)
   recent                print the last recipients of 'send', one per
                         line, most recent first (no server access)
   create --to USER[@SERVER] [--retention DAYS] [--comment TEXT]
                         create an open transaction and print its ID;
                         then add files and commit it in separate steps
   add ID PATH...        upload files and folders into an open transaction
-                        (replaces a file with the same path)
+                        (replaces a file with the same path, skips one with
+                        the same content, continues a cut-off upload)
   rm ID PATH...         remove files from an open transaction, by their
                         path in the transaction (see 'ftc files ID')
   commit ID             commit an open transaction; no changes after that

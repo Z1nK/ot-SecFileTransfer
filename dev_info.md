@@ -208,7 +208,8 @@ pass a callback instead, like `upload_files`' `on_uploaded`). Example:
 `upload_files` and `commit_transaction`. `send` calls all three; `create`,
 `add` and `commit` call one each. Options shared by several commands go
 into a function declared in `commands.hpp` (`new_transaction_options` /
-`new_transaction_from` for `--to`, `--retention`, `--comment`).
+`new_transaction_from` for `--to`, `--retention`, `--comment`; `retry_option` /
+`retry_from` for `--retries`, which also print each retry).
 
 ### Options with values
 
