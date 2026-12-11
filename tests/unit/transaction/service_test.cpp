@@ -13,6 +13,8 @@
 
 using confide::common::ErrCode;
 using confide::common::RelativePath;
+using confide::common::Sha256;
+using confide::storage::UploadKey;
 using confide::transaction::Box;
 using confide::transaction::Caller;
 using confide::transaction::CreateRequest;
@@ -39,6 +41,10 @@ struct FixedClock final : confide::common::IClock {
   void advance(std::chrono::seconds by) { offset += by; }
   std::chrono::seconds offset{0};
 };
+
+UploadKey key_of(std::string_view content) {
+  return UploadKey{.sha256 = Sha256::of(content).value(), .length = content.size()};
+}
 
 // devs = {alice, bob}; carol sends, dave is an outsider.
 bool in_devs(std::string_view user, std::string_view target) {
@@ -79,7 +85,7 @@ protected:
   Transaction create_open() {
     auto tx = service_->create(carol_, CreateRequest{.target_user = "devs", .target_server = {}});
     EXPECT_TRUE(tx.has_value());
-    auto up = service_->begin_upload(carol_, tx->id, path_);
+    auto up = service_->begin_upload(carol_, tx->id, path_, key_of("hello"));
     EXPECT_TRUE(up.has_value());
     EXPECT_TRUE(up->write(std::string_view("hello")).has_value());
     EXPECT_TRUE(up->finish().has_value());
@@ -182,7 +188,7 @@ TEST_F(GroupTargetTest, UnknownIdsLeaveNoLockBehind) {
   for (int i = 0; i < 50; ++i) {
     const auto ghost = confide::common::TransactionId::generate();
     EXPECT_EQ(service_->commit(carol_, ghost).error().code, ErrCode::notfound);
-    EXPECT_EQ(service_->begin_upload(carol_, ghost, path_).error().code, ErrCode::notfound);
+    EXPECT_EQ(service_->begin_upload(carol_, ghost, path_, key_of("")).error().code, ErrCode::notfound);
     EXPECT_EQ(service_->remove_file(carol_, ghost, path_).error().code, ErrCode::notfound);
     EXPECT_EQ(service_->set_retention(admin, ghost, 1).error().code, ErrCode::notfound);
     EXPECT_EQ(service_->admin_delete(admin, ghost).error().code, ErrCode::notfound);
@@ -297,13 +303,65 @@ TEST_F(GroupTargetTest, CommittedTransactionCannotBeDiscarded) {
 // error and leaves no file behind.
 TEST_F(GroupTargetTest, DiscardEndsAnUploadInProgress) {
   const auto tx = create_open();
-  auto up = service_->begin_upload(carol_, tx.id, RelativePath::parse("late.bin").value());
+  auto up = service_->begin_upload(carol_, tx.id, RelativePath::parse("late.bin").value(),
+                                  key_of("bytes"));
   ASSERT_TRUE(up.has_value());
   ASSERT_TRUE(up->write(std::string_view("bytes")).has_value());
 
   ASSERT_TRUE(service_->discard(carol_, tx.id).has_value());
   EXPECT_EQ(up->finish().error().code, ErrCode::notfound);
   EXPECT_FALSE(store_->has_transaction(tx.id));
+}
+
+// FR-15: an upload dropped part-way is continued at the offset the service
+// reports, by one upload at a time.
+TEST_F(GroupTargetTest, InterruptedUploadIsResumed) {
+  auto tx = service_->create(carol_, CreateRequest{.target_user = "devs", .target_server = {}});
+  ASSERT_TRUE(tx.has_value());
+  const auto big = RelativePath::parse("big.bin").value();
+  const std::string whole = "0123456789";
+  {
+    auto up = service_->begin_upload(carol_, tx->id, big, key_of(whole)).value();
+    ASSERT_TRUE(up.write(std::string_view(whole).substr(0, 4)).has_value());
+    // While it runs, nobody else gets the path, not even to ask the offset.
+    EXPECT_EQ(service_->begin_upload(carol_, tx->id, big, key_of(whole)).error().code,
+              ErrCode::resume_conflict);
+    EXPECT_EQ(service_->upload_offset(carol_, tx->id, big, key_of(whole)).error().code,
+              ErrCode::resume_conflict);
+  }  // the connection broke
+
+  const auto asked = service_->upload_offset(carol_, tx->id, big, key_of(whole));
+  ASSERT_TRUE(asked.has_value()) << asked.error().detail;
+  const auto offset = *asked;
+  ASSERT_EQ(offset, 4U);
+  auto up = service_->begin_upload(carol_, tx->id, big, key_of(whole), offset).value();
+  ASSERT_TRUE(up.write(std::string_view(whole).substr(offset)).has_value());
+  const auto entry = up.finish().value();
+  EXPECT_EQ(entry.size, whole.size());
+  EXPECT_EQ(entry.sha256, Sha256::of(whole).value());
+  EXPECT_EQ(service_->upload_offset(carol_, tx->id, big, key_of(whole)).value(), 0U);
+}
+
+// Partial files never outlive the open transaction or the file they belong to.
+TEST_F(GroupTargetTest, CommitAndRemoveDropPartialFiles) {
+  const auto tx = create_open();  // a.txt = "hello"
+  const auto other = RelativePath::parse("b.txt").value();
+  (void)service_->begin_upload(carol_, tx.id, other, key_of("hello world"))
+      .value()
+      .write(std::string_view("hello"));
+  (void)service_->begin_upload(carol_, tx.id, path_, key_of("hello world"))
+      .value()
+      .write(std::string_view("hel"));
+  EXPECT_EQ(service_->upload_offset(carol_, tx.id, other, key_of("hello world")).value(), 5U);
+
+  // Removing a.txt also forgets the new upload of a.txt.
+  ASSERT_TRUE(service_->remove_file(carol_, tx.id, path_).has_value());
+  EXPECT_EQ(service_->upload_offset(carol_, tx.id, path_, key_of("hello world")).value(), 0U);
+
+  ASSERT_TRUE(service_->commit(carol_, tx.id).has_value());
+  EXPECT_FALSE(fs::exists(dir_ / "transactions" / tx.id.str() / "partial"));
+  EXPECT_EQ(service_->upload_offset(carol_, tx.id, other, key_of("hello world")).error().code,
+            ErrCode::conflict);
 }
 
 // The forwarder's failures end up on the transaction, where the sender sees
@@ -420,7 +478,10 @@ TEST_F(GroupTargetTest, OutsidersAreForbidden) {
 
 TEST_F(GroupTargetTest, MembersCannotWrite) {
   const auto tx = create_open();
-  EXPECT_EQ(service_->begin_upload(alice_, tx.id, path_).error().code, ErrCode::forbidden);
+  EXPECT_EQ(service_->begin_upload(alice_, tx.id, path_, key_of("x")).error().code,
+            ErrCode::forbidden);
+  EXPECT_EQ(service_->upload_offset(alice_, tx.id, path_, key_of("x")).error().code,
+            ErrCode::forbidden);
   EXPECT_EQ(service_->remove_file(alice_, tx.id, path_).error().code, ErrCode::forbidden);
   EXPECT_EQ(service_->commit(alice_, tx.id).error().code, ErrCode::forbidden);
 }

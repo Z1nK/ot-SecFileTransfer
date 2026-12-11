@@ -183,7 +183,12 @@ protected:
     fs::remove_all(dir_);
     store_.emplace(FileStore::open(dir_).value());
     ASSERT_TRUE(store_->create_transaction(id_));
-    auto up = store_->begin_upload(id_, path_).value();
+    auto up = store_
+                  ->begin_upload(id_, path_,
+                                 confide::storage::UploadKey{
+                                     .sha256 = Sha256::of(payload_).value(),
+                                     .length = payload_.size()})
+                  .value();
     ASSERT_TRUE(up.write(payload_));
     ASSERT_TRUE(up.commit());
 

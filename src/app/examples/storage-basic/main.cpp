@@ -23,6 +23,7 @@ using confide::common::to_string;
 using confide::storage::Document;
 using confide::storage::FileStore;
 using confide::storage::StoredFile;
+using confide::storage::UploadKey;
 
 namespace fs = std::filesystem;
 
@@ -35,13 +36,16 @@ Result<StoredFile> upload(FileStore& store, const TransactionId& id, std::string
   CFD_TRY(rel, RelativePath::parse(path));
   CFD_TRY(expected, Sha256::of(content));
 
-  CFD_TRY(up, store.begin_upload(id, rel));
+  // The key names the whole file: an interrupted upload keeps its bytes
+  // and a later begin_upload() with the same key continues at its offset.
+  const UploadKey key{.sha256 = expected, .length = content.size()};
+  CFD_TRY(up, store.begin_upload(id, rel, key));
   constexpr std::size_t kChunk = 4;
   for (std::size_t off = 0; off < content.size(); off += kChunk) {
     CFD_TRYV(up.write(content.substr(off, kChunk)));
   }
   // Nothing is visible in the transaction until commit() renames it in.
-  return up.commit(expected);
+  return up.commit();
 }
 
 Result<std::string> download(const FileStore& store, const TransactionId& id,
@@ -94,9 +98,9 @@ Result<void> run(const fs::path& root) {
   // A bad checksum is rejected and the file is not stored.
   CFD_TRY(rel, RelativePath::parse("bad.txt"));
   CFD_TRY(wrong, Sha256::of("something else"));
-  CFD_TRY(up, store.begin_upload(id, rel));
+  CFD_TRY(up, store.begin_upload(id, rel, UploadKey{.sha256 = wrong, .length = 7}));
   CFD_TRYV(up.write("payload"));
-  if (auto r = up.commit(wrong); !r) {
+  if (auto r = up.commit(); !r) {
     std::cout << "bad commit : [" << to_string(r.error().code) << "] " << r.error().detail
               << '\n';
   }

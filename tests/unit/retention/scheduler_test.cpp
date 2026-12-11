@@ -88,7 +88,10 @@ protected:
         alice_,
         CreateRequest{.target_user = "bob", .target_server = {}, .retention_days = retention_days});
     EXPECT_TRUE(tx.has_value());
-    auto up = service_->begin_upload(alice_, tx->id, path_);
+    auto up = service_->begin_upload(
+        alice_, tx->id, path_,
+        confide::storage::UploadKey{.sha256 = confide::common::Sha256::of("hello").value(),
+                                    .length = 5});
     EXPECT_TRUE(up.has_value());
     EXPECT_TRUE(up->write(std::string_view("hello")).has_value());
     EXPECT_TRUE(up->finish().has_value());
