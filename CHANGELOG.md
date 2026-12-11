@@ -11,6 +11,30 @@ Each release is split into two parts:
 
 ## [Unreleased]
 
+### Business logic
+
+#### Added
+- **Resume of an interrupted upload (FR-15).** When the connection breaks during an upload, the server keeps the bytes that arrived, in the transaction's new `partial/` folder (kept across server restarts). A later upload of the same file continues at their end. It continues only when it declares the same SHA-256 and size; otherwise, for example when the file was edited in between, the old bytes are dropped and the upload starts from the beginning.
+- **`ftc send`, `add` and `commit` reconnect by themselves.** If the connection breaks, they try again after 2 s, 4 s, 8 s, ... (at most 30 s), up to `--retries N` failures in a row (default 5; `0` gives up at once). An attempt that got further than the one before starts the count again. An upload sends only the rest of the file. A commit whose answer was lost is not repeated. ftc now treats a connection where nothing moves for 2 minutes as broken, so a crashed server or a dropped network ends in a retry instead of a wait forever.
+- **`ftc add` after a failed `send` sends only what is missing.** Files already in the transaction with the same content are skipped (`(already there)`), and a cut-off file is continued. `send` prints the `ftc add ... && ftc commit ...` line to finish a transaction it left open.
+- **The forwarder continues a cut-off file** on the peer instead of sending it again from the start.
+- **`GET /transactions/{id}/uploads/{path}?sha256=HEX&length=N`** (and `/internal/...` for peers) answers `{"offset":N}`: where to continue an interrupted upload of that content.
+- **`retention.partial_ttl_h`** (default 24): the retention sweep deletes the bytes of interrupted uploads once nothing arrived for this long. Committing a transaction, removing the file and deleting the transaction also remove them.
+
+#### Changed
+- **Uploads need `X-Checksum-SHA256` and `X-Upload-Length`** (the whole file's size); `X-Upload-Offset` (default 0) continues an interrupted upload. Without them a `PUT .../files/{path}` is refused with 400. `rest.max_upload_bytes` now checks `X-Upload-Length`, so a file can't be split over several requests to get past the limit.
+- **New error `resume_conflict` (409):** the file is being uploaded right now, or `X-Upload-Offset` is not where the stored bytes end. Ask for the offset again and retry.
+
+### Technical
+
+#### Added
+- `storage::UploadKey`; `FileStore::begin_upload(id, path, key, offset)` (replaces `begin_upload(id, path)`), `partial_offset()`, `remove_partial()`, `remove_partials()`, `sweep_partials()`; `Upload::suspend()`, called by the destructor of a payload upload instead of deleting it; `Download::seek()`.
+- `TransactionService::begin_upload(..., key, offset)`, `upload_offset()`, `sweep_partials()`; one upload per (transaction, path) at a time; `PendingUpload::finish()` takes no checksum (the key has it) and `suspend()`.
+- `net::UploadRange`; `HttpClient::upload()` takes it instead of a bare digest and reads a file from an offset. After a failed write the client waits 5 s at most for an early answer, and skips the TLS shutdown on a broken connection, so a retry starts at once.
+- `client::RetryOptions` for `upload_files()` and `commit_transaction()`; `OnUploaded` gets a `skipped` flag.
+- `RetentionScheduler` takes `partial_ttl`; `SweepResult::partials`.
+- Tests: storage resume, restart, changed content, wrong offset, sweep; service resume and one-upload-at-a-time; forwarder continuing a partial file; integration step 6b (an upload cut off by curl is continued by `ftc add`).
+
 ## [0.8.0] — 2026-11-17
 
 ### Business logic

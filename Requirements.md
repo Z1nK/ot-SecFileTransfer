@@ -24,7 +24,7 @@ Priorities: **M** = must, **S** = should (if time allows), **C** = could (stretc
 | FR-12 | S | Read-only archive: committed transactions stay readable by authorised users until retention ends. |
 | FR-13 | S | If the target user or server is unknown, the API returns a clear error ("destination unknown"). |
 | FR-14 | S | Command-line client `ftc` (C++, same code base): `send <folder or file>` creates a transaction, uploads all files with their relative paths and commits; `inbox` lists incoming transactions; `get` downloads a transaction keeping its folder structure. `curl` still works for the raw API. |
-| FR-15 | C | Resume of an interrupted upload. |
+| FR-15 | C | Resume of an interrupted upload. *(Done: the server keeps the bytes of an interrupted upload, a new upload of the same content (same SHA-256 and size) continues at their end; `ftc` and the forwarder reconnect and send only the rest.)* |
 
 ## 3. Non-Functional Requirements
 
