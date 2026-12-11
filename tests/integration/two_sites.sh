@@ -12,6 +12,7 @@
 #   5b. A push siteB refuses (unknown user) shows `failed` to the sender, is
 #      in both servers' logs, and is tried again on `ftc retry`.
 #   6. Step by step: create, add, rm, commit.
+#   6b. An upload cut off part-way keeps its bytes; `ftc add` continues it.
 #   7. Admin: root (group "admins" on siteA) lists, changes retention, reads
 #      the business log, ends sessions and deletes; others are refused.
 #   8. ftc settings from a config file, overridden by FTC_SERVER and -s;
@@ -88,6 +89,7 @@ log "3. commit makes a transaction immutable"
 token=$(cat "$WORK"/ftc-state/ftc/tokens/alice@localhost_"${SITE_PORT[siteA]}")
 code=$(curl -s -o /dev/null -w '%{http_code}' --cacert "$WORK/cert.pem" \
   -H "Authorization: Bearer $token" -X PUT --data-binary "late" \
+  -H "X-Checksum-SHA256: $(printf late | sha256sum | cut -d' ' -f1)" -H "X-Upload-Length: 4" \
   "https://localhost:${SITE_PORT[siteA]}/transactions/$id/files/late.txt")
 [[ $code == 409 ]] || die "upload into a committed transaction gave HTTP $code, want 409"
 
@@ -196,6 +198,36 @@ grep -q conflict "$WORK/err.txt" || die "unexpected error: $(cat "$WORK/err.txt"
 ftc_as carol siteA get "$id" "$WORK/carol-steps" >/dev/null
 diff -r "$WORK/src/report" "$WORK/carol-steps/report" || die "carol's step-by-step copy differs"
 [[ ! -e $WORK/carol-steps/a.txt ]] || die "removed a.txt was delivered"
+
+# --- 6b. Resume of an interrupted upload (FR-15) ------------------------------
+log "6b. an upload cut off part-way is continued by ftc add"
+big=$WORK/big.bin
+head -c $((8 * 1024 * 1024)) /dev/urandom >"$big"
+big_sha=$(sha256sum "$big" | cut -d' ' -f1)
+big_len=$(stat -c %s "$big")
+big_id=$(ftc_as alice siteA create --to carol | sent_id)
+site_a="https://localhost:${SITE_PORT[siteA]}"
+# At 1 MB/s for 3 s, curl gives up part of the way: the server keeps the
+# 1 MiB chunks it received whole.
+curl -s -o /dev/null --cacert "$WORK/cert.pem" -H "Authorization: Bearer $token" \
+  -H "X-Checksum-SHA256: $big_sha" -H "X-Upload-Length: $big_len" \
+  -H "Expect:" --limit-rate 1M --max-time 3 -T "$big" "$site_a/transactions/$big_id/files/big.bin" || true
+offset_of_big() {
+  curl -s --cacert "$WORK/cert.pem" -H "Authorization: Bearer $token" \
+    "$site_a/transactions/$big_id/uploads/big.bin?sha256=$big_sha&length=$big_len" |
+    sed -n 's/.*"offset":\([0-9]*\).*/\1/p'
+}
+# 409 while the server has not seen the connection end yet.
+has_partial() { local o; o=$(offset_of_big); [[ -n $o ]] && ((o > 0 && o < big_len)); }
+wait_for 10 has_partial || die "no partial upload kept for $big_id"
+kept=$(offset_of_big)
+ftc_as alice siteA add "$big_id" "$big" >/dev/null
+grep -q "$big_id big.bin: resuming at byte $kept of $big_len" "$WORK/siteA/logs/technical.log" \
+  || die "ftc add did not continue at byte $kept"
+ftc_as alice siteA commit "$big_id" >/dev/null
+[[ ! -e $WORK/siteA/data/transactions/$big_id/partial ]] || die "partial files of $big_id left after commit"
+ftc_as carol siteA get "$big_id" "$WORK/carol-big" >/dev/null
+cmp "$big" "$WORK/carol-big/big.bin" || die "resumed copy differs"
 
 # --- 7. Admin ------------------------------------------------------------------
 log "7. admin interface on siteA"
