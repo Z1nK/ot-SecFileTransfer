@@ -12,6 +12,9 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
+#include <string>
+#include <utility>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -20,34 +23,60 @@ namespace confide::transaction {
 
 class TransactionService;
 
+namespace detail {
+// Marks one (transaction, path) as being uploaded; released when dropped.
+struct UploadSlot {
+  TransactionService* service;
+  common::TransactionId id;
+  std::string path;
+};
+struct UploadSlotRelease {
+  void operator()(UploadSlot* slot) const noexcept;
+};
+}  // namespace detail
+
 // An upload in progress, returned by TransactionService::begin_upload().
 // Bytes are streamed without holding the transaction lock; finish() takes
 // the lock, checks that the transaction is still open, and only then moves
 // the file into place. If the transaction was committed in the meantime,
-// finish() returns `conflict` and the temp file is dropped.
+// finish() returns `conflict`.
+//
+// Dropped without finish() (the connection broke), the bytes received so
+// far are kept for a resume (FR-15): see storage::Upload::suspend(). Only
+// one upload of a path runs at a time; a second gets `resume_conflict`
+// until this one is dropped.
 class PendingUpload {
 public:
   Result<void> write(common::ByteSpan chunk) { return upload_.write(chunk); }
   Result<void> write(std::string_view chunk) { return upload_.write(chunk); }
 
+  // Bytes in the file so far, including those of earlier attempts.
   std::uint64_t size() const noexcept { return upload_.size(); }
 
-  // `integrity` if `expected` (X-Checksum-SHA256) does not match, `conflict`
-  // or `gone` if the transaction is no longer open, plus storage errors.
-  // Logs `file_added` on success.
-  Result<FileEntry> finish(const std::optional<common::Sha256Digest>& expected = std::nullopt);
+  // `validation` if fewer bytes arrived than the UploadKey says (they are
+  // kept), `integrity` if the content does not match its SHA-256,
+  // `conflict` or `gone` if the transaction is no longer open, plus storage
+  // errors. Logs `file_added` on success.
+  Result<FileEntry> finish();
+
+  // Keeps the bytes received so far for a later resume, flushed to disk.
+  Result<void> suspend() { return upload_.suspend(); }
 
 private:
   friend class TransactionService;
 
   PendingUpload(TransactionService& service, common::TransactionId id, Caller caller,
+                std::unique_ptr<detail::UploadSlot, detail::UploadSlotRelease> slot,
                 storage::Upload upload)
       : service_(&service), id_(std::move(id)), caller_(std::move(caller)),
-        upload_(std::move(upload)) {}
+        slot_(std::move(slot)), upload_(std::move(upload)) {}
 
   TransactionService* service_;
   common::TransactionId id_;
   Caller caller_;
+  // Declared before upload_, so it is released only after upload_ has
+  // suspended: the next upload of the path never sees a file still open.
+  std::unique_ptr<detail::UploadSlot, detail::UploadSlotRelease> slot_;
   storage::Upload upload_;
 };
 
@@ -89,8 +118,21 @@ public:
   // (FR-13).
   Result<Transaction> create(const Caller& caller, const CreateRequest& req);
 
+  // Starts the upload of `path`, or continues an interrupted one at
+  // `offset` (FR-15; see storage::FileStore::begin_upload). `key` is the
+  // SHA-256 and size of the whole file. `resume_conflict` if the path is
+  // being uploaded right now or there is nothing to continue at `offset`.
   Result<PendingUpload> begin_upload(const Caller& caller, const common::TransactionId& id,
-                                     const common::RelativePath& path);
+                                     const common::RelativePath& path,
+                                     const storage::UploadKey& key, std::uint64_t offset = 0);
+
+  // Where an upload of `path` with `key` continues: the bytes an earlier,
+  // interrupted attempt left, or 0 (a partial file for another key is
+  // deleted). Same access rules as begin_upload(); `resume_conflict` while
+  // the path is being uploaded.
+  Result<std::uint64_t> upload_offset(const Caller& caller, const common::TransactionId& id,
+                                      const common::RelativePath& path,
+                                      const storage::UploadKey& key);
 
   Result<void> remove_file(const Caller& caller, const common::TransactionId& id,
                            const common::RelativePath& path);
@@ -181,11 +223,21 @@ public:
   // `expired`.
   Result<void> expire(const common::TransactionId& id);
 
+  // Deletes the bytes of interrupted uploads that got nothing new for
+  // longer than `max_idle`. Returns how many.
+  Result<std::size_t> sweep_partials(std::chrono::seconds max_idle);
+
   // Number of per-transaction mutexes held, for tests.
   std::size_t lock_count() const;
 
 private:
   friend class PendingUpload;
+  friend struct detail::UploadSlotRelease;
+
+  // Claims (id, path) for one upload; `resume_conflict` if it is taken.
+  Result<std::unique_ptr<detail::UploadSlot, detail::UploadSlotRelease>> claim_upload(
+      const common::TransactionId& id, const common::RelativePath& path);
+  bool upload_active(const common::TransactionId& id, const common::RelativePath& path) const;
 
   // Mutex of one transaction, created on first use.
   std::shared_ptr<std::mutex> lock_for(const common::TransactionId& id);
@@ -211,6 +263,9 @@ private:
 
   mutable std::mutex locks_mu_;
   std::unordered_map<common::TransactionId, std::shared_ptr<std::mutex>> locks_;
+
+  mutable std::mutex uploads_mu_;
+  std::set<std::pair<common::TransactionId, std::string>> active_uploads_;
 };
 
 }  // namespace confide::transaction

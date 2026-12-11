@@ -68,9 +68,36 @@ Result<Transaction> TransactionService::create(const Caller& caller, const Creat
   return tx;
 }
 
+void detail::UploadSlotRelease::operator()(UploadSlot* slot) const noexcept {
+  {
+    const std::scoped_lock lock(slot->service->uploads_mu_);
+    slot->service->active_uploads_.erase({slot->id, slot->path});
+  }
+  delete slot;  // NOLINT(cppcoreguidelines-owning-memory)
+}
+
+Result<std::unique_ptr<detail::UploadSlot, detail::UploadSlotRelease>>
+TransactionService::claim_upload(const common::TransactionId& id,
+                                 const common::RelativePath& path) {
+  const std::scoped_lock lock(uploads_mu_);
+  if (!active_uploads_.emplace(id, path.str()).second) {
+    return fail(ErrCode::resume_conflict, "'" + path.str() + "' is being uploaded right now");
+  }
+  return std::unique_ptr<detail::UploadSlot, detail::UploadSlotRelease>(
+      new detail::UploadSlot{.service = this, .id = id, .path = path.str()});  // NOLINT
+}
+
+bool TransactionService::upload_active(const common::TransactionId& id,
+                                       const common::RelativePath& path) const {
+  const std::scoped_lock lock(uploads_mu_);
+  return active_uploads_.contains({id, path.str()});
+}
+
 Result<PendingUpload> TransactionService::begin_upload(const Caller& caller,
                                                        const common::TransactionId& id,
-                                                       const common::RelativePath& path) {
+                                                       const common::RelativePath& path,
+                                                       const storage::UploadKey& key,
+                                                       std::uint64_t offset) {
   CFD_TRY(mu, lock_existing(id));
   const std::scoped_lock lock(*mu);
 
@@ -84,11 +111,37 @@ Result<PendingUpload> TransactionService::begin_upload(const Caller& caller,
   CFD_TRYV(require_mutable(tx->state));
 
   // The lock is released before any bytes arrive; finish() checks again.
-  CFD_TRY(upload, store_.begin_upload(id, path));
-  return PendingUpload(*this, id, caller, std::move(upload));
+  // A resume re-reads the bytes already there while holding it: other
+  // calls on this transaction wait that long (a local read, not a network
+  // transfer).
+  CFD_TRY(slot, claim_upload(id, path));
+  CFD_TRY(upload, store_.begin_upload(id, path, key, offset));
+  return PendingUpload(*this, id, caller, std::move(slot), std::move(upload));
 }
 
-Result<FileEntry> PendingUpload::finish(const std::optional<common::Sha256Digest>& expected) {
+Result<std::uint64_t> TransactionService::upload_offset(const Caller& caller,
+                                                        const common::TransactionId& id,
+                                                        const common::RelativePath& path,
+                                                        const storage::UploadKey& key) {
+  CFD_TRY(mu, lock_existing(id));
+  const std::scoped_lock lock(*mu);
+
+  const auto tx = repo_.find(id);
+  if (!tx) {
+    return not_found(id);
+  }
+  if (!may_write(caller, *tx)) {
+    return forbidden(id);
+  }
+  CFD_TRYV(require_mutable(tx->state));
+  if (upload_active(id, path)) {
+    // Its size is still growing, and a mismatching key would delete it.
+    return fail(ErrCode::resume_conflict, "'" + path.str() + "' is being uploaded right now");
+  }
+  return store_.partial_offset(id, path, key);
+}
+
+Result<FileEntry> PendingUpload::finish() {
   CFD_TRY(mu, service_->lock_existing(id_));
   const std::scoped_lock lock(*mu);
 
@@ -100,7 +153,8 @@ Result<FileEntry> PendingUpload::finish(const std::optional<common::Sha256Digest
   // dropped with `upload_`.
   CFD_TRYV(require_mutable(tx->state));
 
-  CFD_TRY(stored, upload_.commit(expected));
+  CFD_TRY(stored, upload_.commit());
+  slot_.reset();  // the file is in place: the path is free for the next upload
   FileEntry entry{.path = stored.path, .size = stored.size, .sha256 = stored.sha256};
   upsert_file(tx->files, entry);
   CFD_TRYV(service_->repo_.save(*tx));
@@ -127,6 +181,10 @@ Result<void> TransactionService::remove_file(const Caller& caller, const common:
   }
   CFD_TRYV(require_mutable(tx->state));
 
+  if (!upload_active(id, path)) {
+    // An interrupted upload of it goes too, or a resume would bring it back.
+    (void)store_.remove_partial(id, path);
+  }
   const auto it = std::ranges::find(tx->files, path, &FileEntry::path);
   if (it == tx->files.end()) {
     return fail(ErrCode::notfound, "no such file: " + path.str());
@@ -170,6 +228,9 @@ Result<Transaction> TransactionService::commit(const Caller& caller,
     tx.committed_at = clock_.now();
     CFD_TRYV(repo_.save_manifest(tx));
     CFD_TRYV(repo_.save(tx));
+    // Uploads not finished by now can never be: their bytes go. An upload
+    // still running fails in finish() and its suspend() finds no folder.
+    (void)store_.remove_partials(id);
 
     const bool pushed = is_origin_peer(caller, tx);
     auto ev = event_for(pushed ? BizEventType::received : BizEventType::committed, tx, caller);
