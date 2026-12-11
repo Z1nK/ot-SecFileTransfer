@@ -82,6 +82,7 @@ rotate_bytes = 67108864          # 0 = never rotate
 default_days = 30
 max_days = 365
 sweep_interval_s = 3600
+partial_ttl_h = 24               # bytes of an interrupted upload are kept this long for a resume
 
 [[peer]]
 name = "siteB"

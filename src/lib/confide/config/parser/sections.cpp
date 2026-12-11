@@ -156,10 +156,11 @@ Result<void> Parser::parse_retention(RetentionCfg& out) {
   if (tbl == nullptr) {
     return {};
   }
-  warn_unknown(*tbl, "retention.", {"default_days", "max_days", "sweep_interval_s"});
+  warn_unknown(*tbl, "retention.", {"default_days", "max_days", "sweep_interval_s", "partial_ttl_h"});
   CFD_TRYV(get(*tbl, "default_days", "retention", out.default_days));
   CFD_TRYV(get(*tbl, "max_days", "retention", out.max_days));
   CFD_TRYV(get(*tbl, "sweep_interval_s", "retention", out.sweep_interval_s));
+  CFD_TRYV(get(*tbl, "partial_ttl_h", "retention", out.partial_ttl_h));
   if (out.default_days == 0) {
     return invalid("retention.default_days must be > 0");
   }
@@ -169,6 +170,9 @@ Result<void> Parser::parse_retention(RetentionCfg& out) {
   }
   if (out.sweep_interval_s == 0) {
     return invalid("retention.sweep_interval_s must be > 0");
+  }
+  if (out.partial_ttl_h == 0) {
+    return invalid("retention.partial_ttl_h must be > 0");
   }
   return {};
 }

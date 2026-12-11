@@ -202,6 +202,7 @@ Everything else has a default. Unknown keys give a warning in the technical log.
 | `retention.default_days` | `30` | retention when the client does not set one (must be > 0) |
 | `retention.max_days` | `365` | upper limit for `retention_days` |
 | `retention.sweep_interval_s` | `3600` | how often to look for expired transactions |
+| `retention.partial_ttl_h` | `24` | an interrupted upload keeps its bytes for a resume; the sweep deletes them once nothing arrived for this many hours |
 | `[[peer]]` `name`, `host`, `port` | port `8080` | another server that transactions can be sent to |
 | `[[peer]]` `token` | — | secret this server sends to the peer |
 | `[[peer]]` `accept_token` | — | secret the peer must send to us (`Authorization: Bearer ...`) |

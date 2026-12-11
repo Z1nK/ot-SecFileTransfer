@@ -9,8 +9,9 @@ constexpr std::string_view kTag = "retention";
 }  // namespace
 
 RetentionScheduler::RetentionScheduler(transaction::TransactionService& service,
-                                       logging::TechLog& tlog, std::chrono::seconds interval)
-    : service_(service), tlog_(tlog), interval_(interval) {}
+                                       logging::TechLog& tlog, std::chrono::seconds interval,
+                                       std::chrono::seconds partial_ttl)
+    : service_(service), tlog_(tlog), interval_(interval), partial_ttl_(partial_ttl) {}
 
 RetentionScheduler::~RetentionScheduler() { stop(); }
 
@@ -47,8 +48,15 @@ SweepResult RetentionScheduler::run_once() {
                  res.error().detail);
     }
   }
-  if (result.expired != 0 || result.failed != 0) {
-    tlog_.info(kTag, "sweep: {} expired, {} failed", result.expired, result.failed);
+  if (auto swept = service_.sweep_partials(partial_ttl_); swept) {
+    result.partials = *swept;
+  } else {
+    tlog_.warn(kTag, "removing old partial uploads failed: [{}] {}",
+               common::to_string(swept.error().code), swept.error().detail);
+  }
+  if (result.expired != 0 || result.failed != 0 || result.partials != 0) {
+    tlog_.info(kTag, "sweep: {} expired, {} failed, {} interrupted upload(s) removed",
+               result.expired, result.failed, result.partials);
   }
   return result;
 }

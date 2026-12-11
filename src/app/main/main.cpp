@@ -297,7 +297,8 @@ Result<void> serve(const config::Config& cfg, const common::IClock& clock, loggi
   // every sweep_interval_s. Sweeps and requests share the per-transaction
   // locks in TransactionService, so they can run side by side.
   retention::RetentionScheduler retention(
-      service, tlog, std::chrono::seconds{cfg.retention().sweep_interval_s});
+      service, tlog, std::chrono::seconds{cfg.retention().sweep_interval_s},
+      std::chrono::hours{cfg.retention().partial_ttl_h});
   retention.start();
   // Picks up what was committed but not delivered before a restart.
   forwarding.start();

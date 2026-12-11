@@ -130,6 +130,9 @@ struct RetentionCfg {
   uint32_t default_days = 30;
   uint32_t max_days = 365;
   uint32_t sweep_interval_s = 3600;
+  // An upload interrupted part-way keeps its bytes for a resume (FR-15);
+  // the sweep deletes them once no byte arrived for this long.
+  uint32_t partial_ttl_h = 24;
 };
 
 // Shortest peer token the config accepts, e.g. `openssl rand -hex 32` (64).
