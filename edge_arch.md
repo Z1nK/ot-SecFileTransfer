@@ -65,7 +65,13 @@ Only the server-to-server API that the forwarder already uses (Architecture.md �
 | PUT | `/internal/transactions/{id}/files/{path*}` | Streamed through the memory buffer (§6) |
 | POST | `/internal/transactions/{id}/commit` | Relayed; in `buffered` mode it waits until earlier files have drained (§6.3) |
 
-Everything else gets `404` with `{"error":"notfound"}`, as on a server. The edge's own status page is not on this listener (§10). The user API (`/transactions`, `/auth`, `/admin`) is not relayed in the minimum version.
+Everything else gets `404` with `{"error":"notfound"}`, as on a server. The edge's own status page is not on this listener (§10). The user API (`/transactions`, `/auth`, `/admin`) is not relayed: the edge is for server-to-server traffic first.
+
+**Last phase, not planned in detail yet: user API relay for `ftc`.** It is for users in a zone that has no confide server of its own. A sketch of what it would need, so that nothing in the earlier phases blocks it:
+- a separate user listener on the edge (no client certificate, like a server's user port, §5.2), relaying to **one configured home server** per listener. No routing by destination: users always talk to their home server, which then forwards as usual;
+- the user's `Authorization` header (Basic login or Bearer user token) passed through unchanged; the home server checks it, the edge stores no user data;
+- streaming in both directions through the same chunk pool: uploads as today, and downloads (`GET .../files/{path}`) the other way round;
+- the same E-7 rule: `ftc` cannot tell the edge from the home server, so `ftc` needs no change, only another `server` URL and the edge's user CA.
 
 ## 4. Routing
 
@@ -612,7 +618,8 @@ Compatibility: an edge relays requests without understanding them beyond the hea
 | 1 — minimum | `confide-edge` executable and `confide-edge` package (.deb/.rpm, unit, config example); relay of `/internal` in `end_to_end` mode, static routes with failover list, mTLS with per-neighbour CA + `send_to` policy, server `[peer_listener]`, chunk pool with budgets, nothing on disk, status endpoint, server-side `via` | The package installs on a host without `confide` and starts with no writable path; a 10 GB transaction goes siteA → edge → siteB with flat edge memory; an edge killed mid-transfer causes a resumed, correct delivery |
 | 2 | Forwarder: `parallel_files` uploads and one worker per peer; TCP tuning guide for VPN-facing hosts (§6.5) | 1000 small files over a 100 ms link take under 20 s; a slow peer does not delay pushes to other peers |
 | 3 | Multi-hop (edge → edge), `Via` loop and hop-limit checks | siteA → edge1 → edge2 → siteD works and a misconfigured loop is reported |
-| Later | `buffered` ack mode with commit barrier and drain grace, only if measurements show a gain that parallel uploads do not give; parallel parts of one large file; CRL / OCSP checks, signed manifests / payload encryption end to end, user API relay for `ftc` across zones, per-route bandwidth limits | — |
+| Later | `buffered` ack mode with commit barrier and drain grace, only if measurements show a gain that parallel uploads do not give; parallel parts of one large file; CRL / OCSP checks, signed manifests / payload encryption end to end, per-route bandwidth limits | — |
+| Last | User API relay for `ftc` clients in zones without a server (§3) | `ftc send` / `inbox` / `get` work through an edge with an unchanged `ftc` |
 
 ## 12. Alternatives Considered
 
@@ -628,8 +635,9 @@ Compatibility: an edge relays requests without understanding them beyond the hea
 1. ~~mTLS or hop tokens?~~ Decided: mTLS from phase 1, a CA per neighbour, separate peer port (§5). Still to ask: does the org publish a CRL, and can it issue a confide-only sub-CA?
 2. ~~Both directions by default?~~ Decided: no. Each direction is allowed explicitly per neighbour with `send_to`, with `["*"]` as an explicit "anything routable" (§5.4).
 3. ~~Link profile?~~ Known: remote sites over VPN (RTT 65–250 ms) to an edge in the main site, fast LAN behind it (§6.5). `buffered` mode moved to "later"; phase 2 is parallel uploads and one worker per peer. Still to measure per VPN: bandwidth with one and with eight streams, and loss (`iperf3`, `ping`), to set `parallel_files`, TCP buffers and `max_bytes`.
-4. Should the edge also relay the user API for `ftc` clients in zones without their own server, or does every zone get a server?
-5. Are unidirectional gateways (data diodes) in scope anywhere? HTTP needs a return channel, so they would need a separate design.
+4. ~~Relay the user API for `ftc`?~~ Decided: yes, but in the last phase. Server-to-server comes first (§3, §11.4).
+5. Data diodes (one-way gateways): **deferred.** None in the current deployments. HTTP needs a return channel, so a diode would need its own design (a one-way sender and receiver around the diode, no answers, integrity checked only at the end). Decide when a real case comes up, and only if it does not complicate the edge.
+6. Edge on the internet border: **deferred, idea only.** External people send into the organisation through an edge on the border instead of a server in the DMZ, so nothing is stored there. This builds on the `ftc` user relay of the last phase (§3), plus internet hardening: one-way policy (inbound only), rate limits, login lockout at the home server, strict request size limits. Not needed now; decide later.
 
 ## Appendix A. Test Setup: siteA → edge1 → siteB
 
