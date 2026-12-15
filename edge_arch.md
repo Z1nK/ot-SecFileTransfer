@@ -74,9 +74,10 @@ Everything else gets `404` with `{"error":"notfound"}`, as on a server. The edge
 | Header | Set by | Meaning |
 |--------|--------|---------|
 | `X-Confide-Destination: siteB` | sending server, never changed | Name of the final server |
-| `X-Confide-Hop-Token: <secret>` | each hop, replaced by every edge | Proves to the next edge that the caller is an allowed upstream (§5) |
 | `X-Confide-Via: edge1, edge2` | each edge appends its name | Loop detection, hop limit, trace |
 | `Authorization: Bearer <token>` | sending server, **passed through unchanged** | The existing peer token, checked by the destination as today (§5) |
+
+Who the caller of each hop is comes from its TLS client certificate (mTLS, §5), not from a header.
 
 The destination server checks `X-Confide-Destination`: if present and not its own `instance_name`, it answers `422` with `unknown_destination` (detail: "this is siteX, not siteB"); this catches wrong route tables early.
 
@@ -88,7 +89,7 @@ Each edge has a static table: destination name → ordered list of next hops. A 
 # confide-edge.toml (edge1)
 [[route]]
 destination = "siteB"
-next = ["siteB-direct"]          # tried in order; the next one on connect failure
+next = ["siteB"]                 # [[neighbor]] names (§5), tried in order; the next one on connect failure
 
 [[route]]
 destination = "siteD"
@@ -116,59 +117,128 @@ A peer gains an optional `via`: the edges to try, in order. Without `via` it wor
 name = "edge1"
 host = "edge1.dmz.example.org"
 port = 8443
-hop_token = "<secret siteA sends to edge1>"
+ca = "/etc/confide/trust/org1-ca.pem"     # who may sign edge1's certificate (§5)
+cert_name = "edge1.dmz.example.org"       # the name that must be in it
 
 [[edge]]
-name = "edge1b"                   # second edge for failover
+name = "edge1b"                            # second edge for failover
 host = "edge1b.dmz.example.org"
 port = 8443
-hop_token = "<...>"
+ca = "/etc/confide/trust/org1-ca.pem"
+cert_name = "edge1b.dmz.example.org"
 
 [[peer]]
 name = "siteB"
-via = ["edge1", "edge1b"]         # host/port of siteB are then not used by siteA
+via = ["edge1", "edge1b"]                  # host/port/ca of siteB are then not needed by siteA
 token = "<secret we send to siteB>"
 accept_token = "<secret siteB sends to us>"
 ```
 
-The return path (siteB → siteA) is configured the same way on siteB. An edge relays in both directions; which directions are allowed is a policy question (§5).
+The return path (siteB → siteA) is configured the same way on siteB. Which directions an edge relays is decided per neighbour (`send_to`, §5.4). A full example with all three machines is in Appendix A.
 
 ## 5. Authentication and Trust
 
-Two separate questions, two separate secrets:
+### 5.1 Two questions, two mechanisms
 
 | Question | Who answers it | How |
 |----------|----------------|-----|
-| *May this caller use this edge, and for this destination?* | each edge | `X-Confide-Hop-Token` matched against the edge's `[[upstream]]` list; each upstream has a list of allowed destinations. Option: mTLS client certificates instead of the hop token. |
-| *Which server sent this transaction?* | the destination server | The unchanged `Authorization: Bearer` peer token, exactly as today: the destination maps it to a peer name, so `alice@siteA` stays provable end to end. |
+| *Is the machine at the other end of this hop really edge1 / siteA, and where may it send?* | both ends of every hop | **mTLS**: both sides present a certificate in the TLS handshake. Each side checks it against the CA configured **for that neighbour** and against the neighbour's expected name (§5.3). |
+| *Which server sent this transaction?* | the destination server | The unchanged `Authorization: Bearer` peer token, exactly as today: the destination maps it to a peer name, so `alice@siteA` stays provable end to end. The edges pass it through and cannot mint one. |
 
-```toml
-# confide-edge.toml
-[[upstream]]
-name = "siteA"
-hop_token = "<secret siteA sends to us>"
-allow = ["siteB", "siteC", "siteD"]
+mTLS replaces the hop token of the first draft: a caller without an accepted certificate is dropped in the handshake, before the edge reads one byte of HTTP, and the private key never leaves its machine. Shared hop secrets are not used at all.
 
-[[upstream]]
-name = "edge2"
-hop_token = "<...>"
-allow = ["siteA"]
+### 5.2 Users and servers use separate ports and separate certificates
 
-[[next_hop]]
-name = "siteB-direct"
-host = "siteb.office.example.org"
-port = 8080
+A server gets a second listener used only by peers and edges. Users never connect to it, and peers never use the user port.
 
-[[next_hop]]
-name = "edge2"
-host = "edge2.remote.example.org"
-port = 8443
-hop_token = "<secret we send to edge2>"   # only for edges
+```mermaid
+flowchart LR
+    U[users, ftc<br/>maybe outside the org] -- "HTTPS :8080<br/>[rest] + [tls]<br/>no client cert" --> S
+    E[edge or direct peer] -- "mTLS :8443<br/>[peer_listener]<br/>client cert required" --> S
+    subgraph S[confide-server]
+        R[user API<br/>/transactions /auth /admin]
+        I[peer API<br/>/internal]
+    end
 ```
 
-Consequences to accept knowingly:
-- The edge **does not need to know** peer tokens and cannot mint a valid one. A compromised edge cannot invent transactions from a site whose token it has never seen.
-- The edge terminates TLS, so it **does see** payload and the passing Bearer token in RAM. A compromised edge can read data and replay a token. Removing that needs end-to-end protection (signed manifests, payload encryption): listed as later work (§12), not minimum.
+| | User listener (`[rest]` + `[tls]`, exists) | Peer listener (`[peer_listener]`, new) |
+|---|---|---|
+| Serves | `/transactions`, `/auth`, `/admin` | `/internal` only |
+| Server certificate | `[tls] cert/key`: from whatever CA the users trust (org CA, public CA for outside users, ...) | `[peer_listener] cert/key`: from the CA the neighbours trust. **Defaults to the `[tls]` files** when the same certificate is fine for both |
+| Client certificate | not asked for | **required**, checked per neighbour (§5.3) |
+| Firewall | open to users | open only to the edges / peers |
+
+Why separate: the TLS handshake happens before the request path is known, so a single port cannot ask peers for a certificate without also asking users. Separate ports also let users and servers use certificates from different CAs, and let the firewall expose the peer API to the edges only.
+
+Backward compatibility: without `[peer_listener]`, `/internal` stays on the user port with Bearer tokens only, as today. Direct peers without edges keep working unchanged.
+
+The server's outgoing connections (forwarder → edge or peer) present the `[peer_listener]` certificate as client certificate. It therefore needs both `serverAuth` and `clientAuth` in its Extended Key Usage. Check with:
+
+```bash
+openssl x509 -in peer.pem -noout -ext extendedKeyUsage
+#   TLS Web Server Authentication, TLS Web Client Authentication   <- good
+```
+
+### 5.3 Trust per neighbour, so several organisations can take part
+
+Servers can belong to different organisations, each with its own CA. Trust is therefore never global: **every neighbour entry carries its own `ca` and `cert_name`**:
+
+```toml
+[[neighbor]]                       # on an edge; [[edge]] / [[peer]] on a server look the same
+name = "siteB"
+ca = "/etc/confide-edge/trust/org2-ca.pem"   # org2 signs siteB's certificate
+cert_name = "siteb.org2.example"             # DNS name (SAN) that must be in it
+```
+
+A connection is accepted only if **all** of these hold:
+
+1. The certificate chain is valid, not expired, and (if a CRL is configured) not revoked.
+2. The certificate's SAN contains the `cert_name` of a configured neighbour.
+3. The chain ends at **that neighbour's** `ca`, not just at any CA the listener knows.
+
+Rule 3 matters once several organisations are involved. The listener has to accept certificates from org1 and org2, but org2's CA must not be able to issue a certificate named `sitea.org1.example` and pass as siteA. Implementation: the listener's trust store holds every neighbour's CA so that the handshake can complete. Right after it, the presented chain is verified again against only the CA of the neighbour that `cert_name` selected.
+
+A `ca` file can be:
+- an organisation root, plus the allowlist of names above (the common case);
+- a sub-CA used only for confide machines (stricter: other org certificates fail in the handshake already);
+- the neighbour's own self-signed certificate (tests, or pinning one machine).
+
+Several neighbours from the same organisation simply point to the same `ca` file.
+
+Each hop only needs to trust its direct neighbours. siteA trusts edge1's CA and nothing from siteB's organisation; edge1 trusts both. The end-to-end link between siteA and siteB is the Bearer peer token.
+
+### 5.4 Edge policy
+
+On an edge, one `[[neighbor]]` block describes a machine on either side: how to reach it (for routes towards it), how to recognise it (for connections from it), and where it may send through this edge:
+
+```toml
+[[neighbor]]
+name = "siteA"
+host = "sitea.org1.example"        # used when a route points to siteA
+port = 8443
+ca = "/etc/confide-edge/trust/org1-ca.pem"
+cert_name = "sitea.org1.example"
+send_to = ["siteB", "siteC"]       # destinations siteA may reach via this edge; [] = none
+
+[[neighbor]]
+name = "edge2"
+host = "edge2.remote.example"
+port = 8443
+ca = "/etc/confide-edge/trust/org3-ca.pem"
+cert_name = "edge2.remote.example"
+send_to = ["siteA"]
+```
+
+A connection from a recognised neighbour that names a destination outside its `send_to` gets `403 forbidden`. Each direction is therefore allowed explicitly (§13, question 2).
+
+### 5.5 Optional: tie a peer token to its path
+
+On the destination, `via` on a `[[peer]]` can also be enforced: siteB accepts siteA's Bearer token only on connections authenticated as siteA itself or as one of the edges in siteA's `via`. A stolen siteA token is then useless from any other machine.
+
+### 5.6 What remains open
+
+- The edge terminates TLS, so it **does see** payload and the passing Bearer token in RAM. A compromised edge can read data and replay a token. Removing that needs end-to-end protection (signed manifests, payload encryption): later work (§11.4), not minimum.
+- Certificates expire. Expiry dates are shown on the status page (§10), and a warning is logged 30 days before.
 
 ## 6. Memory Buffer (the "Sponge")
 
@@ -288,8 +358,8 @@ sequenceDiagram
     participant E as edge1
     participant B as siteB api
 
-    A->>E: POST /internal/transactions (Dest: siteB, hop token, Bearer)
-    E->>E: check hop token, policy, route
+    A->>E: POST /internal/transactions (mTLS as siteA, Dest: siteB, Bearer)
+    E->>E: check client certificate, send_to policy, route
     E->>B: POST /internal/transactions (Bearer unchanged, Via: edge1)
     B-->>E: 200
     E-->>A: 200
@@ -347,7 +417,7 @@ src/app/edge/main.cpp            confide-edge executable: config, signals, mlock
 src/lib/confide/edge/
     config      route table, upstreams, next hops, buffer settings (reuses config/ TOML loader)
     router      destination -> next hop selection, hop-down tracking, Via/loop checks
-    policy      hop-token check, allowed destinations per upstream
+    policy      client certificate -> neighbour (name + its CA), send_to check
     pool        locked chunk pool with global and per-stream budgets
     relay       paired upstream/downstream connection, streamed PUT, commit barrier
     listener    Beast/Asio accept loop, TLS, one listener per zone interface
@@ -409,20 +479,21 @@ Compatibility: an edge relays requests without understanding them beyond the hea
 
 | Where | Change |
 |-------|--------|
-| `config` | `[[edge]]` blocks; `via = [...]` on `[[peer]]` |
-| `forwarder` | If the peer has `via`: connect to the first reachable edge, add `X-Confide-Destination` and `X-Confide-Hop-Token`, keep the Bearer peer token. Optional later: one worker per peer, so a slow destination does not block the others. |
+| `config` | `[peer_listener]` (bind, port, cert/key defaulting to `[tls]`); `[[edge]]` blocks; `via`, `ca`, `cert_name` on `[[peer]]` |
+| `api` / `HttpServer` | Second listener for `/internal` only, client certificate required and mapped to a neighbour (§5.3); `/internal` removed from the user port when `[peer_listener]` is set |
+| `forwarder` | If the peer has `via`: connect to the first reachable edge, present the peer certificate (mTLS), add `X-Confide-Destination`, keep the Bearer peer token. Optional later: one worker per peer, so a slow destination does not block the others. |
 | `api` (`/internal` handlers) | Reject `X-Confide-Destination` ≠ own name with `422 unknown_destination` |
-| `net::HttpClient` | None: edges answer like servers (E-7) |
+| `net::HttpClient` | Present a client certificate; verify the server against a per-neighbour CA and `cert_name`. API answers need no change (E-7) |
 | Tests | Integration test: siteA → edge → siteB; kill the edge mid-file and check resume through a second edge |
 
 ### 11.4 Phases
 
 | Phase | Content | Done when |
 |-------|---------|-----------|
-| 1 — minimum | `confide-edge` executable and `confide-edge` package (.deb/.rpm, unit, config example); relay of `/internal` in `end_to_end` mode, static routes with failover list, hop tokens + destination policy, chunk pool with budgets, nothing on disk, status endpoint, server-side `via` | The package installs on a host without `confide` and starts with no writable path; a 10 GB transaction goes siteA → edge → siteB with flat edge memory; an edge killed mid-transfer causes a resumed, correct delivery |
+| 1 — minimum | `confide-edge` executable and `confide-edge` package (.deb/.rpm, unit, config example); relay of `/internal` in `end_to_end` mode, static routes with failover list, mTLS with per-neighbour CA + `send_to` policy, server `[peer_listener]`, chunk pool with budgets, nothing on disk, status endpoint, server-side `via` | The package installs on a host without `confide` and starts with no writable path; a 10 GB transaction goes siteA → edge → siteB with flat edge memory; an edge killed mid-transfer causes a resumed, correct delivery |
 | 2 | `buffered` ack mode with commit barrier and drain grace | Many-small-files benchmark over a high-latency link is clearly faster than phase 1 |
 | 3 | Multi-hop (edge → edge), `Via` loop and hop-limit checks | siteA → edge1 → edge2 → siteD works and a misconfigured loop is reported |
-| Later | mTLS between hops, signed manifests / payload encryption end to end, user API relay for `ftc` across zones, per-route bandwidth limits | — |
+| Later | CRL / OCSP checks, signed manifests / payload encryption end to end, user API relay for `ftc` across zones, per-route bandwidth limits | — |
 
 ## 12. Alternatives Considered
 
@@ -430,12 +501,241 @@ Compatibility: an edge relays requests without understanding them beyond the hea
 |--------|-------------------|
 | nginx / HAProxy as reverse proxy | Fine for phase 1 alone, but: request buffering in nginx spills to disk temp files (breaks E-1) or is off (no sponge); no commit barrier; no policy on our destination header without custom scripting; a second product to configure and audit. Worth keeping as a fallback for a quick pilot. |
 | L4 TCP relay with SNI routing (end-to-end TLS) | Edge cannot see payload (good), but: no session break at the zone boundary (E-5), no application-level ack, routing only by host name, no multi-hop by destination name. |
+| Shared hop tokens instead of mTLS | Simpler without a PKI, but the edge parses HTTP from anyone who can reach its port, and a copied token works from any machine. Dropped: a small test CA (Appendix A) is enough for labs. |
 | Store-and-forward edge (a full server in the DMZ) | Possible today with two one-hop forwards, but it keeps data at rest in the DMZ, which is what the edge is meant to avoid. |
 
 ## 13. Open Questions
 
-1. Do the zone rules require mTLS between hops from the start, or are hop tokens over TLS enough for phase 1?
-2. Should the edge relay in both directions by default, or must each direction be allowed explicitly per upstream (proposed: explicit)?
+1. ~~mTLS or hop tokens?~~ Decided: mTLS from phase 1, a CA per neighbour, separate peer port (§5). Still to ask: does the org publish a CRL, and can it issue a confide-only sub-CA?
+2. Both directions by default? Proposed: no, each direction is allowed explicitly per neighbour with `send_to` (§5.4). To confirm.
 3. Is there a target buffer size and link profile (bandwidth, RTT on each leg)? It decides whether `buffered` mode is worth doing in phase 2.
 4. Should the edge also relay the user API for `ftc` clients in zones without their own server, or does every zone get a server?
 5. Are unidirectional gateways (data diodes) in scope anywhere? HTTP needs a return channel, so they would need a separate design.
+
+## Appendix A. Test Setup: siteA → edge1 → siteB
+
+Planned config, nothing implemented yet. Three machines, two organisations, separate certificates for users and for servers:
+
+```mermaid
+flowchart LR
+    UA[users of siteA] -- ":8080 users-ca" --> A
+    subgraph O1[Org1]
+        A[siteA<br/>sitea.org1.test]
+        E[edge1<br/>edge1.org1.test]
+    end
+    subgraph O2[Org2]
+        B[siteB<br/>siteb.org2.test]
+    end
+    A -- "mTLS :8443<br/>org1 ↔ org1" --> E
+    E -- "mTLS :8443<br/>org1 ↔ org2" --> B
+    UB[users of siteB] -- ":8080 users-ca" --> B
+```
+
+### A.1 Certificates
+
+Self-signed certificates are fine for tests. Better than one self-signed certificate per machine is a small **self-signed test CA** per organisation: it works exactly like production (a CA plus a name allowlist), and a renewed certificate needs no config change on the neighbours. Run once, on a machine of your own (not one of the three):
+
+```bash
+#!/usr/bin/env bash
+# Test PKI for siteA -> edge1 -> siteB. Not for production.
+set -euo pipefail
+mkdir -p test-pki && cd test-pki
+
+# ca <file> <common name>: self-signed CA, 10 years
+ca() {
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -keyout "$1.key" -out "$1.pem" -days 3650 -subj "/CN=$2" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign"
+}
+
+# cert <file> <ca file> <dns name> <eku>: key + certificate signed by the CA, ~2 years
+cert() {
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+      -keyout "$1.key" -subj "/CN=$3" |
+    openssl x509 -req -CA "$2.pem" -CAkey "$2.key" -CAcreateserial \
+      -out "$1.pem" -days 825 -extfile <(printf '%s\n' \
+        "subjectAltName=DNS:$3" \
+        "basicConstraints=critical,CA:FALSE" \
+        "keyUsage=critical,digitalSignature" \
+        "extendedKeyUsage=$4")
+}
+
+ca users-ca "Test Users CA"     # user HTTPS on both servers
+ca org1-ca  "Test Org1 CA"      # siteA and edge1
+ca org2-ca  "Test Org2 CA"      # siteB, another organisation
+
+cert sitea-users users-ca sitea.org1.test serverAuth
+cert siteb-users users-ca siteb.org2.test serverAuth
+cert sitea-peer  org1-ca  sitea.org1.test serverAuth,clientAuth
+cert edge1       org1-ca  edge1.org1.test serverAuth,clientAuth
+cert siteb-peer  org2-ca  siteb.org2.test serverAuth,clientAuth
+
+chmod 600 ./*.key
+```
+
+Checked with OpenSSL 3.5: `openssl verify -purpose sslclient -CAfile org1-ca.pem edge1.pem` → OK; siteB's certificate against `org1-ca.pem` → fails, as it should; a `*-users` certificate as client certificate → fails (no `clientAuth`), as it should.
+
+### A.2 What goes on which machine
+
+| Machine | Own key + certificate | Trusts (CA files) | Never copy there |
+|---------|-----------------------|-------------------|------------------|
+| siteA | `sitea-users.{pem,key}` (users), `sitea-peer.{pem,key}` (peers) | `org1-ca.pem` (for edge1) | any `*-ca.key` |
+| edge1 | `edge1.{pem,key}` | `org1-ca.pem` (for siteA), `org2-ca.pem` (for siteB) | any `*-ca.key` |
+| siteB | `siteb-users.{pem,key}`, `siteb-peer.{pem,key}` | `org1-ca.pem` (for edge1) | any `*-ca.key` |
+| user PCs | – | `users-ca.pem` (`ca` in `ftc.toml`) | any `*.key` |
+
+The `*-ca.key` files stay on the machine that made them: whoever has them can make certificates for any name. siteA never needs anything from Org2, because it only talks to edge1.
+
+One shared secret is still needed for the end-to-end peer tokens, one per direction:
+
+```bash
+openssl rand -hex 32   # T_AB: siteA -> siteB
+openssl rand -hex 32   # T_BA: siteB -> siteA
+```
+
+Name resolution in a lab without DNS (`/etc/hosts` on all three machines, and on user PCs for the servers):
+
+```
+10.0.1.10  sitea.org1.test
+10.0.2.10  edge1.org1.test
+10.0.3.10  siteb.org2.test
+```
+
+### A.3 siteA: `/etc/confide/server.toml`
+
+```toml
+instance_name = "siteA"
+
+[rest]                                  # users
+bind = "0.0.0.0"
+port = 8080
+
+[tls]                                   # certificate users see
+enabled = true
+cert = "/etc/confide/tls/sitea-users.pem"
+key  = "/etc/confide/tls/sitea-users.key"
+
+[peer_listener]                         # new: peers and edges only, client cert required
+bind = "0.0.0.0"
+port = 8443
+cert = "/etc/confide/tls/sitea-peer.pem"   # leave cert/key out to use the [tls] files
+key  = "/etc/confide/tls/sitea-peer.key"
+
+[[edge]]
+name = "edge1"
+host = "edge1.org1.test"
+port = 8443
+ca = "/etc/confide/trust/org1-ca.pem"
+cert_name = "edge1.org1.test"
+
+[[peer]]
+name = "siteB"
+via = ["edge1"]
+token = "<T_AB>"
+accept_token = "<T_BA>"
+```
+
+### A.4 edge1: `/etc/confide-edge/edge.toml`
+
+```toml
+name = "edge1"
+
+[listener]
+bind = "0.0.0.0"
+port = 8443
+
+[tls]                                   # presented to both sides, as server and as client
+cert = "/etc/confide-edge/tls/edge1.pem"
+key  = "/etc/confide-edge/tls/edge1.key"
+
+[management]
+bind = "127.0.0.1:9090"
+
+[buffer]
+max_bytes = "256MiB"                    # small for a lab
+
+[[neighbor]]
+name = "siteA"
+host = "sitea.org1.test"
+port = 8443
+ca = "/etc/confide-edge/trust/org1-ca.pem"
+cert_name = "sitea.org1.test"
+send_to = ["siteB"]
+
+[[neighbor]]
+name = "siteB"
+host = "siteb.org2.test"
+port = 8443
+ca = "/etc/confide-edge/trust/org2-ca.pem"
+cert_name = "siteb.org2.test"
+send_to = ["siteA"]
+
+[[route]]
+destination = "siteB"
+next = ["siteB"]
+
+[[route]]
+destination = "siteA"
+next = ["siteA"]
+```
+
+### A.5 siteB: `/etc/confide/server.toml`
+
+```toml
+instance_name = "siteB"
+
+[rest]
+bind = "0.0.0.0"
+port = 8080
+
+[tls]
+enabled = true
+cert = "/etc/confide/tls/siteb-users.pem"
+key  = "/etc/confide/tls/siteb-users.key"
+
+[peer_listener]
+bind = "0.0.0.0"
+port = 8443
+cert = "/etc/confide/tls/siteb-peer.pem"
+key  = "/etc/confide/tls/siteb-peer.key"
+
+[[edge]]
+name = "edge1"
+host = "edge1.org1.test"
+port = 8443
+ca = "/etc/confide/trust/org1-ca.pem"   # edge1 belongs to Org1
+cert_name = "edge1.org1.test"
+
+[[peer]]
+name = "siteA"
+via = ["edge1"]
+token = "<T_BA>"
+accept_token = "<T_AB>"
+```
+
+### A.6 Firewall
+
+| To | Port | Open for |
+|----|------|----------|
+| siteA, siteB | 8080 | their users |
+| siteA, siteB | 8443 | edge1 only |
+| edge1 | 8443 | siteA, siteB only |
+| edge1 | 9090 | nobody (localhost only) |
+
+### A.7 Variants
+
+- **One certificate for users and peers:** leave `cert`/`key` out of `[peer_listener]`; it uses the `[tls]` files. The certificate then needs `clientAuth` as well, and users must trust the same CA as the neighbours.
+- **Org sub-CA for confide machines:** point `ca` at the sub-CA's certificate instead of the org root. Nothing else changes.
+- **Self-signed certificate per machine, no CA:** make each certificate with `openssl req -x509 ... -addext "subjectAltName=DNS:<name>" -addext "extendedKeyUsage=serverAuth,clientAuth"`, and set a neighbour's `ca` to **that neighbour's certificate file**. It works, but every renewal means copying the new file to all neighbours.
+
+### A.8 Checking the handshake (once implemented)
+
+```bash
+# From siteA: edge1 must accept siteA's certificate ...
+openssl s_client -connect edge1.org1.test:8443 -verify_return_error \
+  -CAfile org1-ca.pem -verify_hostname edge1.org1.test \
+  -cert sitea-peer.pem -key sitea-peer.key </dev/null
+# ... and refuse a connection without one (handshake alert, no HTTP answer)
+openssl s_client -connect edge1.org1.test:8443 -CAfile org1-ca.pem </dev/null
+```
