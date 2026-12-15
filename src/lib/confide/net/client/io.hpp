@@ -1,6 +1,7 @@
 #pragma once
 // Internal to HttpClient: namespace aliases, constants and error helpers.
 #include "net/http_client.hpp"
+#include "net/wire.hpp"
 
 #include <boost/beast/core/error.hpp>
 #include <boost/beast/http/status.hpp>
@@ -23,9 +24,6 @@ using common::ErrCode;
 using common::Error;
 
 constexpr std::string_view kDefaultPort = "8080";
-constexpr std::string_view kChecksumHeader = "X-Checksum-SHA256";
-constexpr std::string_view kUploadLengthHeader = "X-Upload-Length";
-constexpr std::string_view kUploadOffsetHeader = "X-Upload-Offset";
 
 // Limit for JSON and error bodies; file bodies have none.
 constexpr std::uint64_t kMaxReplyBytes = std::uint64_t{16} << 20;

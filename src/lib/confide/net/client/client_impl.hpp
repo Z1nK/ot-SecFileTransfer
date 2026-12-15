@@ -121,6 +121,9 @@ struct HttpClient::Impl {
     if (!authorization.empty()) {
       req.set(http::field::authorization, authorization);
     }
+    for (const auto& [name, value] : options.extra_headers) {
+      req.set(name, value);
+    }
     req.keep_alive(false);
     return req;
   }
@@ -219,11 +222,13 @@ struct HttpClient::Impl {
     }
 
     beast::ssl_stream<beast::tcp_stream> stream(io, *tls);
-    // SNI, and the certificate must name the host we asked for.
-    if (SSL_set_tlsext_host_name(stream.native_handle(), url.host.c_str()) == 0) {
+    // SNI, and the certificate must name the host we asked for (or the
+    // neighbour's cert_name, when given).
+    const std::string& name = options.server_name.empty() ? url.host : options.server_name;
+    if (SSL_set_tlsext_host_name(stream.native_handle(), name.c_str()) == 0) {
       return fail(ErrCode::internal, "TLS: cannot set SNI host name");
     }
-    stream.set_verify_callback(ssl::host_name_verification(url.host));
+    stream.set_verify_callback(ssl::host_name_verification(name));
     auto& tcp_layer = beast::get_lowest_layer(stream);
     arm(stream);
     ec = run([&](auto handler) { tcp_layer.async_connect(endpoints, std::move(handler)); });

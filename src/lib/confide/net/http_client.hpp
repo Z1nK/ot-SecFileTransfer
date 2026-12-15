@@ -14,6 +14,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace confide::net {
 
@@ -49,6 +51,16 @@ struct ClientOptions {
   // limit, not a total one: a long transfer is fine as long as bytes move.
   std::chrono::milliseconds io_timeout{0};
   std::string user_agent = "confide";
+  // Client certificate (mTLS, edge_arch.md §5.2), presented when the
+  // server asks for one. Both or neither.
+  std::optional<std::filesystem::path> client_cert{};
+  std::optional<std::filesystem::path> client_key{};
+  // Name the server's certificate must carry, and the SNI sent; the URL's
+  // host if empty. Set to a neighbour's cert_name when its host is an IP
+  // or an alias.
+  std::string server_name{};
+  // Sent with every request, e.g. X-Confide-Destination through an edge.
+  std::vector<std::pair<std::string, std::string>> extra_headers{};
 };
 
 // What an upload sends (FR-15): the whole file is `length` bytes with
@@ -82,7 +94,8 @@ public:
   // usually from login(), or an error that ends the request.
   using Relogin = std::function<Result<std::string>(HttpClient&)>;
 
-  // `validation` if the CA bundle can't be loaded.
+  // `validation` if the CA bundle can't be loaded or the client key does
+  // not match its certificate, `io` if a client certificate file can't be read.
   static Result<HttpClient> create(ServerUrl url, ClientOptions options = {});
 
   // Token endpoints: users log in at /auth/token, admins at /admin/token.

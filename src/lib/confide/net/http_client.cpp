@@ -4,6 +4,7 @@
 #include "net/client/client_impl.hpp"
 #include "net/client/io.hpp"
 #include "net/client/source_body.hpp"
+#include "net/tls_trust.hpp"
 
 #include <openssl/crypto.h>
 
@@ -45,17 +46,8 @@ HttpClient::~HttpClient() = default;
 Result<HttpClient> HttpClient::create(ServerUrl url, ClientOptions options) {
   auto impl = std::make_unique<Impl>();
   if (url.tls) {
-    impl->tls = std::make_unique<ssl::context>(ssl::context::tls_client);
-    impl->tls->set_verify_mode(ssl::verify_peer);
-    beast::error_code ec;
-    if (options.ca_file) {
-      impl->tls->load_verify_file(options.ca_file->string(), ec);
-    } else {
-      impl->tls->set_default_verify_paths(ec);
-    }
-    if (ec) {
-      return fail(ErrCode::validation, "CA certificates: " + ec.message());
-    }
+    CFD_TRY(tls, make_client_context(options.ca_file, options.client_cert, options.client_key));
+    impl->tls = std::move(tls);
   }
   impl->url = std::move(url);
   impl->options = std::move(options);

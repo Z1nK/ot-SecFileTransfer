@@ -2,7 +2,9 @@ set(LOCAL_LIB_NAME net)
 
 add_library(${LOCAL_LIB_NAME} STATIC
   http_client.cpp
+  tls_trust.cpp
   url.cpp
+  wire.cpp
 )
 
 # HttpClient internals; private headers live next to them.
@@ -20,15 +22,16 @@ target_include_directories(${LOCAL_LIB_NAME} PUBLIC
   )
 
 # http_client.hpp uses Result, Sha256Digest and beast::http::verb.
+# tls_trust.hpp exposes asio::ssl::context, so OpenSSL is public too.
 target_link_libraries(${LOCAL_LIB_NAME} PUBLIC
   ${PROJECT_NAMESPACE}::common-static
   Boost::headers
+  OpenSSL::SSL
 )
 
 # Asio/Beast with TLS and Boost.JSON stay inside http_client.cpp.
 target_link_libraries(${LOCAL_LIB_NAME} PRIVATE
   Boost::json
-  OpenSSL::SSL
   Threads::Threads
 )
 

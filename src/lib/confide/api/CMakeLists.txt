@@ -34,6 +34,7 @@ target_link_libraries(${LOCAL_LIB_NAME} PUBLIC
   ${PROJECT_NAMESPACE}::transaction-static
   ${PROJECT_NAMESPACE}::config-static
   ${PROJECT_NAMESPACE}::logging-static
+  ${PROJECT_NAMESPACE}::net-static
   Boost::headers
   OpenSSL::SSL
   Threads::Threads

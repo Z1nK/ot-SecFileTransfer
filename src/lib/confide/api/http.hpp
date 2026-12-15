@@ -1,5 +1,6 @@
 #pragma once
 #include "common/error.hpp"
+#include "net/wire.hpp"
 #include "storage/storage.hpp"
 
 #include <boost/asio/awaitable.hpp>
@@ -26,20 +27,13 @@ using common::Result;
 // chunks through Exchange, so a 10 GB upload never sits in memory (NFR-4).
 using RequestHeader = http::request_header<>;
 
-// Header carrying the client's SHA-256 of an uploaded file, and the stored
-// digest on a download.
-inline constexpr std::string_view kChecksumHeader = "X-Checksum-SHA256";
-
-// Resumable uploads (FR-15): size of the whole file, and where the body of
-// this request starts in it (0 if absent).
-inline constexpr std::string_view kUploadLengthHeader = "X-Upload-Length";
-inline constexpr std::string_view kUploadOffsetHeader = "X-Upload-Offset";
-
-// HTTP status for each error code, as documented in common/error.hpp.
-http::status status_for(common::ErrCode code);
-
-// {"error":"<to_string(code)>","detail":"..."}. Body of every error response.
-std::string error_body(const common::Error& err);
+// Shared with the client and confide-edge (net/wire.hpp): the custom
+// headers, the status for each error code and the error body.
+using net::kChecksumHeader;
+using net::kUploadLengthHeader;
+using net::kUploadOffsetHeader;
+using net::status_for;
+using net::error_body;
 
 // A small response with an in-memory body: JSON or an error.
 struct Response {

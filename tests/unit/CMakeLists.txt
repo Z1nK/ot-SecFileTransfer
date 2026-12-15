@@ -13,6 +13,7 @@ function(confide_add_unit_tests name)
   gtest_discover_tests(${name})
 endfunction()
 
+add_subdirectory(support)
 add_subdirectory(common)
 add_subdirectory(logging)
 add_subdirectory(config)

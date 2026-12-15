@@ -3,6 +3,7 @@ set(LOCAL_LIB_NAME config)
 add_library(${LOCAL_LIB_NAME} STATIC
   config.cpp
   parser.cpp
+  toml_util.cpp
 )
 
 # Parser members, one file per group of sections.
@@ -27,7 +28,7 @@ target_link_libraries(${LOCAL_LIB_NAME}
   PUBLIC
     ${PROJECT_NAMESPACE}::common-static
     ${PROJECT_NAMESPACE}::logging-static
-  PRIVATE
+    # toml_util.hpp (shared with the edge config) exposes toml::value.
     toml11::toml11
 )
 

@@ -5,6 +5,7 @@
 // point, getters), parser/sections.cpp, parser/auth.cpp, parser/ldap.cpp. Everyone else goes through ConfigLoader.
 
 #include "config/config.hpp"
+#include "config/toml_util.hpp"
 
 #include <toml.hpp>
 
@@ -24,9 +25,7 @@
 
 namespace confide::config::detail {
 
-inline std::unexpected<common::Error> invalid(std::string detail) {
-  return std::unexpected(common::Error::make(common::ErrCode::validation, std::move(detail)));
-}
+using toml_util::invalid;
 
 // Turns one TOML document into a validated Config. Every getter leaves the
 // target untouched when the key is absent, so the struct defaults in
@@ -73,48 +72,29 @@ private:
   Result<void> parse_retention(RetentionCfg& out);
   Result<void> parse_peers(std::vector<PeerCfg>& out, const std::string& instance_name);
 
-  // Optional sub-table; nullptr when the section is absent.
-  static Result<const toml::value*> section(const toml::value& tbl, const std::string& key);
-
-  // Typed getters. `where` is the section prefix used in error messages.
-  static Result<void> get(const toml::value& tbl, const std::string& key, std::string_view where,
-                          std::string& out);
-  static Result<void> get(const toml::value& tbl, const std::string& key, std::string_view where,
-                          bool& out);
+  // Thin wrappers over config/toml_util.hpp, shared with the edge config.
+  static Result<const toml::value*> section(const toml::value& tbl, const std::string& key) {
+    return toml_util::section(tbl, key);
+  }
   template <class T>
-    requires std::is_unsigned_v<T>
   static Result<void> get(const toml::value& tbl, const std::string& key, std::string_view where,
-                          T& out);
+                          T& out) {
+    return toml_util::get(tbl, key, where, out);
+  }
+  // Relative paths are resolved against the config file's directory, so the
+  // server behaves the same whatever its working directory is.
   Result<void> get(const toml::value& tbl, const std::string& key, std::string_view where,
-                   std::filesystem::path& out) const;
-
-  // Typos like `prot = 8080` would otherwise be silently ignored.
+                   std::filesystem::path& out) const {
+    return toml_util::get_path(tbl, key, where, base_dir_, out);
+  }
   void warn_unknown(const toml::value& tbl, std::string_view where,
-                    std::initializer_list<std::string_view> known);
+                    std::initializer_list<std::string_view> known) {
+    toml_util::warn_unknown(tbl, where, known, warnings_);
+  }
 
   const toml::value& root_;
   std::filesystem::path base_dir_;
   std::vector<std::string> warnings_;
 };
-
-template <class T>
-  requires std::is_unsigned_v<T>
-Result<void> Parser::get(const toml::value& tbl, const std::string& key, std::string_view where,
-                         T& out) {
-  if (!tbl.contains(key)) {
-    return {};
-  }
-  const auto& v = tbl.at(key);
-  if (!v.is_integer()) {
-    return invalid(std::format("{}.{}: expected an integer", where, key));
-  }
-  const auto n = v.as_integer();
-  if (n < 0 || static_cast<std::uint64_t>(n) > std::numeric_limits<T>::max()) {
-    return invalid(std::format("{}.{}: {} is out of range [0, {}]", where, key, n,
-                               std::numeric_limits<T>::max()));
-  }
-  out = static_cast<T>(n);
-  return {};
-}
 
 }  // namespace confide::config::detail
