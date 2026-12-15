@@ -229,7 +229,80 @@ cert_name = "edge2.remote.example"
 send_to = ["siteA"]
 ```
 
-A connection from a recognised neighbour that names a destination outside its `send_to` gets `403 forbidden`. Each direction is therefore allowed explicitly (§13, question 2).
+#### `send_to` rules
+
+- `send_to` lists the destination server names (`X-Confide-Destination`) that pushes **started by or arriving from** this neighbour may name. It says nothing about traffic *to* the neighbour, which only needs a route.
+- Missing or `[]`: the neighbour may not push anything through this edge. It can still receive, if a route points to it.
+- `["*"]`: any destination this edge has a route for. With a default route (`destination = "*"`), that means any destination at all. `"*"` must be the only entry; mixing it with names is a config error. The edge logs a notice at startup for every neighbour with `"*"`, because adding a route then quietly widens what that neighbour may reach.
+- A destination outside `send_to` → `403 forbidden`, on the first request (`POST /internal/transactions`), so no payload crosses. The forwarder does not retry it; the sender sees a forward error.
+- At startup, a name in `send_to` without a route gives a warning.
+- Answers always flow back. The destination's replies to a push (`201`, the commit answer, resume offsets) travel on the sender's own connection. A one-way policy only stops the other side from *starting* pushes.
+
+So each direction is allowed explicitly (§13, question 2).
+
+#### Examples
+
+Both directions (the lab in Appendix A):
+
+```toml
+[[neighbor]]
+name = "siteA"
+send_to = ["siteB"]
+
+[[neighbor]]
+name = "siteB"
+send_to = ["siteA"]
+```
+
+One way only: data may leave the OT zone, nothing may be pushed into it:
+
+```toml
+[[neighbor]]
+name = "siteA-plant"          # OT zone
+send_to = ["siteB-office"]
+
+[[neighbor]]
+name = "siteB-office"         # office zone
+send_to = []                  # or leave the line out
+```
+
+One edge between several sites with different rights:
+
+```toml
+[[neighbor]]
+name = "plant-ctrl"
+send_to = ["office", "archive"]
+
+[[neighbor]]
+name = "plant-safety"
+send_to = ["archive"]
+
+[[neighbor]]
+name = "office"
+send_to = ["plant-ctrl"]      # never to plant-safety
+
+[[neighbor]]
+name = "archive"
+send_to = []                  # receives only
+```
+
+Trusted core network, anything goes:
+
+```toml
+[[neighbor]]
+name = "core-hub"
+send_to = ["*"]               # every destination this edge can route to
+```
+
+#### Multi-hop: who checks what
+
+An edge sees only its direct neighbours' certificates. For a push arriving from `edge2`, edge1 cannot tell whether siteD or siteE behind edge2 started it, so `send_to` on an edge neighbour applies to everything that edge relays. Finer rules are not added at edge1 (for example from an origin header), because edge1 could not verify such a header, and the destination already decides reliably. Each layer checks what it can verify:
+
+| Who | Checks | Based on |
+|-----|--------|----------|
+| edge2 | siteD may send to siteA, siteE may not | siteD's and siteE's certificates (`send_to` on edge2) |
+| edge1 | what comes from edge2 may only go to siteA | edge2's certificate (`send_to` on edge1) |
+| siteA | only configured peers may deliver to it | Bearer peer token (`[[peer]]` on siteA). An unknown sender gets `401` on its first request, before any file is sent |
 
 ### 5.5 Optional: tie a peer token to its path
 
@@ -507,7 +580,7 @@ Compatibility: an edge relays requests without understanding them beyond the hea
 ## 13. Open Questions
 
 1. ~~mTLS or hop tokens?~~ Decided: mTLS from phase 1, a CA per neighbour, separate peer port (§5). Still to ask: does the org publish a CRL, and can it issue a confide-only sub-CA?
-2. Both directions by default? Proposed: no, each direction is allowed explicitly per neighbour with `send_to` (§5.4). To confirm.
+2. ~~Both directions by default?~~ Decided: no. Each direction is allowed explicitly per neighbour with `send_to`, with `["*"]` as an explicit "anything routable" (§5.4).
 3. Is there a target buffer size and link profile (bandwidth, RTT on each leg)? It decides whether `buffered` mode is worth doing in phase 2.
 4. Should the edge also relay the user API for `ftc` clients in zones without their own server, or does every zone get a server?
 5. Are unidirectional gateways (data diodes) in scope anywhere? HTTP needs a return channel, so they would need a separate design.
