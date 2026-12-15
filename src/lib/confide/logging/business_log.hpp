@@ -49,6 +49,7 @@ struct BizEvent {
   std::string from_user{};            // sender of the transaction
   std::string to_user{};              // target user
   std::string to_server{};            // target server; empty = local delivery
+  std::string via{};                  // edges a push went through: "edge1, edge2"
   std::optional<std::string> file{};  // relative path, for file events
   std::optional<uint64_t> size{};
   std::optional<std::string> sha256{};

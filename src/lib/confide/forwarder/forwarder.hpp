@@ -21,16 +21,36 @@ namespace confide::forwarder {
 
 using common::Result;
 
+// Where a push connects to: the peer itself, or an edge on the way to it.
+struct Hop {
+  std::string name;  // the edge's name; the peer's for a direct push
+  net::ServerUrl url;
+  // CA that must have signed its certificate; ForwarderOptions::ca_file
+  // (or the system CAs) if unset.
+  std::optional<std::filesystem::path> ca{};
+  // Name its certificate must carry; the URL's host if empty.
+  std::string server_name{};
+};
+
 // A server we push to, from a [[peer]] block.
 struct Peer {
   std::string name;
-  net::ServerUrl url;
-  std::string token;  // the token we present to it (PeerCfg::token)
+  net::ServerUrl url;  // unused when `via` is set
+  std::string token;   // the token we present to it (PeerCfg::token)
+  // Direct push with mTLS: the peer's CA and cert_name (PeerCfg::ca).
+  std::optional<std::filesystem::path> ca{};
+  std::string server_name{};
+  // Edges to push through, in order (edge_arch.md §4.3); empty = direct.
+  std::vector<Hop> via{};
 };
 
 struct ForwarderOptions {
   std::vector<Peer> peers;
   std::optional<std::filesystem::path> ca_file{};  // verifies https peers; system CAs if unset
+  // Client certificate presented on every push ([peer_listener] cert/key):
+  // edges and mTLS peers require one (edge_arch.md §5.2).
+  std::optional<std::filesystem::path> client_cert{};
+  std::optional<std::filesystem::path> client_key{};
   // Longest a single connect, read or write may stall. Generous, because
   // the peer re-hashes every file before it answers the commit.
   std::chrono::milliseconds io_timeout{std::chrono::minutes{5}};
@@ -62,6 +82,12 @@ struct ForwarderOptions {
 // the next start, since fixing it usually means changing a config. A retry
 // first asks the peer how far the earlier push got, so files are sent again
 // only into a transaction that is still open there.
+//
+// Through edges (Peer::via), every request also carries
+// X-Confide-Destination (the peer's name) and X-Confide-Relay; the peer
+// token still goes end to end. If the first request of a push finds an
+// edge `unavailable` (down, or no way on from there), the next edge is
+// tried; the push then stays on the edge that answered.
 //
 // One worker thread pushes one transaction at a time. Thread-safe.
 class Forwarder {
@@ -119,6 +145,13 @@ private:
   void run();
   std::chrono::milliseconds backoff(std::uint32_t attempts) const;
   const Peer* find_peer(std::string_view name) const;
+  // Where `peer` is pushed to, in the order to try.
+  std::vector<Hop> hops_for(const Peer& peer) const;
+  // A client for one hop of `peer`, with token and relay headers.
+  Result<net::HttpClient> client_for(const Peer& peer, const Hop& hop) const;
+  // Makes `client` the one stop() cancels (nullptr: none); `unavailable`
+  // if stopping.
+  Result<void> set_active(net::HttpClient* client);
 
   transaction::TransactionService& service_;
   const storage::FileStore& store_;

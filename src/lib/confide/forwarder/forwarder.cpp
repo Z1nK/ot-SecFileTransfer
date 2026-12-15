@@ -1,6 +1,7 @@
 #include "forwarder/forwarder.hpp"
 
 #include "api/json.hpp"
+#include "net/wire.hpp"
 
 #include <boost/beast/http/verb.hpp>
 #include <boost/json.hpp>
@@ -174,6 +175,42 @@ void Forwarder::record(const common::TransactionId& id, const Error& err,
   }
 }
 
+std::vector<Hop> Forwarder::hops_for(const Peer& peer) const {
+  if (!peer.via.empty()) {
+    return peer.via;
+  }
+  return {Hop{.name = peer.name, .url = peer.url, .ca = peer.ca, .server_name = peer.server_name}};
+}
+
+Result<net::HttpClient> Forwarder::client_for(const Peer& peer, const Hop& hop) const {
+  net::ClientOptions opts{
+      .ca_file = hop.ca ? hop.ca : options_.ca_file,
+      .io_timeout = options_.io_timeout,
+      .user_agent = "confide-forwarder",
+      .client_cert = options_.client_cert,
+      .client_key = options_.client_key,
+      .server_name = hop.server_name,
+  };
+  if (!peer.via.empty()) {
+    opts.extra_headers = {
+        {std::string{net::kDestinationHeader}, peer.name},
+        {std::string{net::kRelayHeader}, std::string{net::kRelayVersion}},
+    };
+  }
+  CFD_TRY(client, net::HttpClient::create(hop.url, std::move(opts)));
+  client.set_token(peer.token);
+  return client;
+}
+
+Result<void> Forwarder::set_active(net::HttpClient* client) {
+  const std::scoped_lock lock(mu_);
+  if (client != nullptr && stop_) {
+    return fail(ErrCode::unavailable, "forwarder is stopping");
+  }
+  active_ = client;
+  return {};
+}
+
 Result<void> Forwarder::push(const common::TransactionId& id) {
   CFD_TRY(tx, service_.outgoing(id));
   const auto* peer = find_peer(tx.target_server);
@@ -182,39 +219,46 @@ Result<void> Forwarder::push(const common::TransactionId& id) {
                 std::format("server '{}' is not a configured peer", tx.target_server));
   }
 
-  CFD_TRY(client, net::HttpClient::create(peer->url, {
-                                                         .ca_file = options_.ca_file,
-                                                         .io_timeout = options_.io_timeout,
-                                                         .user_agent = "confide-forwarder",
-                                                     }));
-  client.set_token(peer->token);
-
-  // stop() cancels the client while it is registered here.
-  {
-    const std::scoped_lock lock(mu_);
-    if (stop_) {
-      return fail(ErrCode::unavailable, "forwarder is stopping");
-    }
-    active_ = &client;
-  }
+  // stop() cancels the registered client.
   struct Unregister {
     Forwarder& self;
-    ~Unregister() {
-      const std::scoped_lock lock(self.mu_);
-      self.active_ = nullptr;
-    }
+    ~Unregister() { (void)self.set_active(nullptr); }
   } const unregister{*this};
 
+  const auto receive_body = api::encode_receive(transaction::ReceiveRequest{
+      .id = tx.id,
+      .sender = tx.sender,
+      .target_user = tx.target_user,
+      .created_at = tx.created_at,
+      .expires_at = tx.expires_at,
+      .comment = tx.comment,
+  });
+
+  // The first request picks the hop: an edge that is down, or has no way
+  // on, gets `unavailable`, and the next one is tried. POST is safe to send
+  // again: a second one gets `conflict`, handled below.
+  const auto hops = hops_for(*peer);
+  std::optional<net::HttpClient> chosen;
+  const Hop* used = nullptr;
+  Result<std::string> created = fail(ErrCode::internal, "no hop");
+  for (const auto& hop : hops) {
+    CFD_TRY(client, client_for(*peer, hop));
+    CFD_TRYV(set_active(nullptr));  // the old client is about to go
+    chosen.emplace(std::move(client));
+    CFD_TRYV(set_active(&*chosen));
+    created = chosen->call(http_verb::post, kInternal, receive_body);
+    used = &hop;
+    if (created || created.error().code != ErrCode::unavailable || is_stopping()
+        || &hop == &hops.back()) {
+      break;
+    }
+    tlog_.info(kTag, "{}: edge {} unavailable ({}), trying {}", id.str(), hop.name,
+               created.error().detail, (&hop + 1)->name);
+  }
+  auto& client = *chosen;
+  const bool through_edge = !peer->via.empty();
+
   const std::string target = std::string{kInternal} + "/" + id.str();
-  const auto created = client.call(http_verb::post, kInternal,
-                                   api::encode_receive(transaction::ReceiveRequest{
-                                       .id = tx.id,
-                                       .sender = tx.sender,
-                                       .target_user = tx.target_user,
-                                       .created_at = tx.created_at,
-                                       .expires_at = tx.expires_at,
-                                       .comment = tx.comment,
-                                   }));
   bool committed_there = false;
   if (!created) {
     if (created.error().code != ErrCode::conflict) {
@@ -262,9 +306,10 @@ Result<void> Forwarder::push(const common::TransactionId& id) {
     CFD_TRYV(client.call(http_verb::post, target + "/commit"));
   }
 
-  CFD_TRYV(service_.mark_delivered(id));
-  tlog_.info(kTag, "{} delivered to {}@{}: {} file(s), {} bytes", id.str(), tx.target_user,
-             peer->name, tx.files.size(), tx.total_bytes());
+  CFD_TRYV(service_.mark_delivered(id, through_edge ? used->name : std::string{}));
+  tlog_.info(kTag, "{} delivered to {}@{}{}: {} file(s), {} bytes", id.str(), tx.target_user,
+             peer->name, through_edge ? " via " + used->name : std::string{}, tx.files.size(),
+             tx.total_bytes());
   return {};
 }
 

@@ -36,6 +36,7 @@
 #include <format>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <system_error>
@@ -103,18 +104,40 @@ transaction::DestinationCheck destination_check(const config::Config& cfg,
 
 // Peers from [[peer]], reached over https when [tls] is on (the same switch
 // as our own API), verified with tls.ca.
+//
+// A peer with `via` is pushed to through those [[edge]]s, each verified
+// against its own ca and cert_name; one with `ca` directly, verified the
+// same way. With [peer_listener], its certificate is our client certificate.
 forwarder::ForwarderOptions forwarder_options(const config::Config& cfg) {
   forwarder::ForwarderOptions options;
   for (const auto& p : cfg.peers()) {
-    options.peers.push_back(forwarder::Peer{
+    forwarder::Peer peer{
         .name = p.name,
         .url = net::ServerUrl{.tls = cfg.tls().enabled, .host = p.host,
                               .port = std::to_string(p.port)},
         .token = p.token,
-    });
+    };
+    if (!p.ca.empty()) {
+      peer.ca = p.ca;
+      peer.server_name = p.cert_name;
+    }
+    for (const auto& name : p.via) {
+      const auto* e = cfg.find_edge(name);  // the config checked it exists
+      peer.via.push_back(forwarder::Hop{
+          .name = e->name,
+          .url = net::ServerUrl{.tls = true, .host = e->host, .port = std::to_string(e->port)},
+          .ca = e->ca,
+          .server_name = e->cert_name,
+      });
+    }
+    options.peers.push_back(std::move(peer));
   }
   if (!cfg.tls().ca_path.empty()) {
     options.ca_file = cfg.tls().ca_path;
+  }
+  if (const auto& listener = cfg.peer_listener()) {
+    options.client_cert = listener->cert_path;
+    options.client_key = listener->key_path;
   }
   return options;
 }
@@ -128,7 +151,7 @@ api::AdminOptions admin_options(const config::Config& cfg) {
       .auth_provider = cfg.auth().provider == config::AuthProvider::ldap ? "ldap" : "local",
   };
   for (const auto& p : cfg.peers()) {
-    options.peers.push_back({.name = p.name, .host = p.host, .port = p.port});
+    options.peers.push_back({.name = p.name, .host = p.host, .port = p.port, .via = p.via});
   }
   return options;
 }
@@ -259,10 +282,22 @@ Result<void> serve(const config::Config& cfg, const common::IClock& clock, loggi
   forwarder::Forwarder forwarding(service, store, tlog, std::move(forward_options));
   forward = &forwarding;
 
-  api::TransactionHandlers handlers(
-      service, blog, tlog, api::HandlerOptions{.max_upload_bytes = cfg.rest().max_upload_bytes});
+  api::TransactionHandlers handlers(service, blog, tlog,
+                                    api::HandlerOptions{
+                                        .max_upload_bytes = cfg.rest().max_upload_bytes,
+                                        .local_server = cfg.instance_name(),
+                                    });
+  // With [peer_listener], /internal moves to its own mTLS port and leaves
+  // the user port (edge_arch.md §5.2).
+  const bool peer_port = cfg.peer_listener().has_value();
   api::Router router;
-  CFD_TRYV(handlers.register_routes(router));
+  api::Router peer_router;
+  if (peer_port) {
+    CFD_TRYV(handlers.register_user_routes(router));
+    CFD_TRYV(handlers.register_internal_routes(peer_router));
+  } else {
+    CFD_TRYV(handlers.register_routes(router));
+  }
 
   CFD_TRY(users_and_peers, auth::Authenticator::create(cfg, *directory, clock));
   const HeaderAuthenticator authenticator(users_and_peers);
@@ -280,6 +315,11 @@ Result<void> serve(const config::Config& cfg, const common::IClock& clock, loggi
   CFD_TRY(options, api::ServerOptions::from_config(cfg));
   const bool tls = options.tls != nullptr;
   api::HttpServer server(std::move(options), router, authenticator, tlog);
+  std::optional<api::HttpServer> peer_server;
+  if (peer_port) {
+    CFD_TRY(peer_options, api::ServerOptions::peer_from_config(cfg));
+    peer_server.emplace(std::move(peer_options), peer_router, authenticator, tlog);
+  }
 
   // Installed before start() so an early Ctrl+C is not lost.
   asio::io_context signal_io;
@@ -288,10 +328,20 @@ Result<void> serve(const config::Config& cfg, const common::IClock& clock, loggi
     if (!ec) {
       tlog.info(kTag, "signal {}, shutting down", signo);
       server.stop();
+      if (peer_server) {
+        peer_server->stop();
+      }
     }
   });
 
   CFD_TRYV(server.start());
+  if (peer_server) {
+    if (auto started = peer_server->start(); !started) {
+      server.stop();
+      server.wait();
+      return started;
+    }
+  }
 
   // Sweeps once now (catches what expired while the server was down), then
   // every sweep_interval_s. Sweeps and requests share the per-transaction
@@ -308,9 +358,17 @@ Result<void> serve(const config::Config& cfg, const common::IClock& clock, loggi
   }
   tlog.info(kTag, "{} listening on {}:{} ({})", cfg.instance_name(), cfg.rest().bind, server.port(),
             tls ? "https" : "http");
+  if (peer_server) {
+    tlog.info(kTag, "peer listener (/internal, client certificates required) on {}:{}, "
+                    "{} edge(s)",
+              cfg.peer_listener()->bind, peer_server->port(), cfg.edges().size());
+  }
 
   signal_io.run();  // returns once the signal handler has run
   server.wait();
+  if (peer_server) {
+    peer_server->wait();
+  }
   // A push in progress is aborted and redone on the next start.
   forwarding.stop();
   retention.stop();

@@ -82,6 +82,7 @@ std::string BusinessLog::format(const BizEvent& e, common::Timestamp ts) {
   line.str("from", e.from_user);
   line.str("to", e.to_user);
   line.str("server", e.to_server);
+  line.str("via", e.via);
   line.opt("file", e.file);
   line.num("size", e.size);
   line.opt("sha256", e.sha256);

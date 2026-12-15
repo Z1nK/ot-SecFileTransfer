@@ -39,6 +39,7 @@ inline BizEvent event_for(BizEventType type, const Transaction& tx, const Caller
       .from_user = tx.sender,
       .to_user = tx.target_user,
       .to_server = tx.target_server,
+      .via = caller.via,
   };
 }
 

@@ -45,6 +45,11 @@ struct HttpServer::Impl {
   template <class Stream>
   asio::awaitable<void> serve_requests(Stream& stream);
 
+  // serve.cpp: after a TLS handshake on the peer listener, which neighbour
+  // presented the client certificate; always fine without client_trust.
+  template <class Stream>
+  Result<void> identify(Stream& stream);
+
   // dispatch.cpp: routes one request, authenticates the caller from
   // `source` (client IP) and runs the handler.
   asio::awaitable<void> dispatch(Exchange& ex, const std::string& source);

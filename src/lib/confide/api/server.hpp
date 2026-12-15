@@ -3,6 +3,7 @@
 #include "api/router.hpp"
 #include "config/config.hpp"
 #include "logging/tech_log.hpp"
+#include "net/tls_trust.hpp"
 
 #include <boost/asio/ssl/context.hpp>
 
@@ -30,11 +31,24 @@ struct ServerOptions {
   // nullptr = plain HTTP. Shared with nothing else; built by make_tls_context().
   std::shared_ptr<asio::ssl::context> tls{};
 
+  // Peer listener (edge_arch.md §5.2): set together with a `tls` context on
+  // which client_trust->require_client_certificates() was called. After
+  // each handshake the client certificate must identify a configured
+  // neighbour (per-neighbour CA, §5.3), or the connection is closed before
+  // any HTTP is read.
+  std::shared_ptr<const net::NeighborTrust> client_trust{};
+
   // bind, port, threads, blocking_threads, timeout, max_upload_bytes and
   // trusted_proxies from [rest]; TLS from
   // [tls] when enabled.
   // `io` if the certificate or key can't be loaded.
   static Result<ServerOptions> from_config(const config::Config& cfg);
+
+  // The [peer_listener] of `cfg`: its bind/port/cert/key, [rest]'s other
+  // settings, and client certificates required from the [[edge]] blocks
+  // and the [[peer]] blocks with a `ca`. `internal` if there is no
+  // [peer_listener]; `io` / `validation` as make_tls_context().
+  static Result<ServerOptions> peer_from_config(const config::Config& cfg);
 };
 
 // Server-side TLS 1.2+ context from cert_path / key_path (FR-11). `io` if

@@ -10,6 +10,7 @@ add_library(${LOCAL_LIB_NAME} STATIC
 target_sources(${LOCAL_LIB_NAME} PRIVATE
   parser/auth.cpp
   parser/ldap.cpp
+  parser/relay.cpp
   parser/sections.cpp
 )
 

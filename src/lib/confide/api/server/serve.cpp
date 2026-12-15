@@ -22,6 +22,17 @@ using detail::kTok;
 using detail::set_timeout;
 using detail::write_response;
 
+namespace {
+
+template <class Stream>
+std::string remote_of(Stream& stream) {
+  boost::system::error_code ec;
+  const auto ep = beast::get_lowest_layer(stream).socket().remote_endpoint(ec);
+  return ec ? std::string{"?"} : ep.address().to_string();
+}
+
+}  // namespace
+
 // GCC false positive: the temporary produced by `co_await` lives in the coroutine frame and
 // GCC cannot prove it is initialized when the frame is torn down.
 #if defined(__GNUC__) && !defined(__clang__)
@@ -65,7 +76,17 @@ asio::awaitable<void> HttpServer::Impl::serve(tcp::socket socket) {
       set_timeout(tls_stream, options.request_timeout);
       auto [ec] = co_await tls_stream.async_handshake(ssl::stream_base::server, kTok);
       if (ec) {
-        tlog.debug(kTag, "TLS handshake failed: {}", ec.message());
+        // On the peer listener a refused client certificate ends here: a
+        // neighbour with a broken setup or a stranger, worth a line.
+        if (options.client_trust) {
+          tlog.warn(kTag, "peer listener: TLS handshake with {} failed: {}",
+                    remote_of(tls_stream), ec.message());
+        } else {
+          tlog.debug(kTag, "TLS handshake failed: {}", ec.message());
+        }
+      } else if (auto who = identify(tls_stream); !who) {
+        tlog.warn(kTag, "peer listener: refused {}: {}", remote_of(tls_stream),
+                  who.error().detail);
       } else {
         co_await serve_requests(tls_stream);
         set_timeout(tls_stream, options.request_timeout);
@@ -124,6 +145,16 @@ asio::awaitable<void> HttpServer::Impl::serve_requests(Stream& stream) {
       co_return;
     }
   }
+}
+
+template <class Stream>
+Result<void> HttpServer::Impl::identify(Stream& stream) {
+  if (!options.client_trust) {
+    return {};
+  }
+  CFD_TRY(who, options.client_trust->identify(stream.native_handle()));
+  tlog.debug(kTag, "peer listener: {} is neighbour {}", remote_of(stream), who.neighbor);
+  return {};
 }
 
 std::string HttpServer::Impl::client_address(const RequestHeader& req, const std::string& peer) {

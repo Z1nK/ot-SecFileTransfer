@@ -98,6 +98,7 @@ struct PeerView {
   std::string name;
   std::string host;
   std::uint16_t port = 0;
+  std::vector<std::string> via{};  // edges pushed through; omitted when empty
 };
 
 // GET /admin/status

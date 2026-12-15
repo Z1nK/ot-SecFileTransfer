@@ -68,9 +68,53 @@ Result<storage::UploadKey> upload_key(std::string_view sha_text, std::string_vie
 TransactionHandlers::TransactionHandlers(transaction::TransactionService& service,
                                          logging::BusinessLog& blog, logging::TechLog& tlog,
                                          HandlerOptions options)
-    : service_(service), blog_(blog), tlog_(tlog), options_(options) {}
+    : service_(service), blog_(blog), tlog_(tlog), options_(std::move(options)) {}
 
 Result<void> TransactionHandlers::register_routes(Router& router) {
+  CFD_TRYV(register_user_routes(router));
+  return register_internal_routes(router);
+}
+
+Result<void> TransactionHandlers::register_user_routes(Router& router) {
+  return add_routes(router, false);
+}
+
+Result<void> TransactionHandlers::register_internal_routes(Router& router) {
+  return add_routes(router, true);
+}
+
+Result<void> TransactionHandlers::check_relay_headers(RequestContext& ctx) const {
+  const auto& req = ctx.exchange.request();
+  if (const auto relay = sv(req[net::kRelayHeader]);
+      !relay.empty() && relay != net::kRelayVersion) {
+    return std::unexpected(Error::make(
+        ErrCode::validation,
+        std::format("{}: version '{}' is not supported (this server knows {})", net::kRelayHeader,
+                    relay, net::kRelayVersion)));
+  }
+  // Catches a wrong route table on an edge early (§4.1).
+  if (const auto dest = sv(req[net::kDestinationHeader]);
+      !dest.empty() && !options_.local_server.empty() && dest != options_.local_server) {
+    return std::unexpected(
+        Error::make(ErrCode::unknown_destination,
+                    std::format("this is {}, not {}", options_.local_server, dest)));
+  }
+  ctx.caller.via = std::string{sv(req[net::kViaHeader])};
+  return {};
+}
+
+asio::awaitable<void> TransactionHandlers::internal_call(RequestContext& ctx, Method fn) {
+  if (auto ok = check_relay_headers(ctx); !ok) {
+    return fail_owned(ctx, std::move(ok).error());
+  }
+  return (this->*fn)(ctx);
+}
+
+asio::awaitable<void> TransactionHandlers::fail_owned(RequestContext& ctx, Error err) {
+  co_await fail(ctx, err);
+}
+
+Result<void> TransactionHandlers::add_routes(Router& router, bool internal) {
   using http::verb;
   using M = asio::awaitable<void> (TransactionHandlers::*)(RequestContext&);
   struct Def {
@@ -178,11 +222,20 @@ Result<void> TransactionHandlers::register_routes(Router& router) {
       },
   };
   for (const auto& d : defs) {
+    if ((d.access == Access::peer) != internal) {
+      continue;
+    }
+    Handler handler;
+    if (internal) {
+      handler = [this, fn = d.fn](RequestContext& ctx) { return internal_call(ctx, fn); };
+    } else {
+      handler = [this, fn = d.fn](RequestContext& ctx) { return (this->*fn)(ctx); };
+    }
     CFD_TRYV(router.add(Route{
         .method = d.method,
         .pattern = d.pattern,
         .access = d.access,
-        .handler = [this, fn = d.fn](RequestContext& ctx) { return (this->*fn)(ctx); },
+        .handler = std::move(handler),
     }));
   }
   return {};

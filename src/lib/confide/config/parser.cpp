@@ -19,7 +19,7 @@ Result<Config> Parser::run() {
   }
   warn_unknown(root_, "",
                {"instance_name", "storage", "rest", "tls", "auth", "user", "group", "log",
-                "retention", "peer"});
+                "retention", "peer", "peer_listener", "edge"});
 
   std::string instance_name;
   CFD_TRYV(get(root_, "instance_name", "config", instance_name));
@@ -42,9 +42,14 @@ Result<Config> Parser::run() {
   CFD_TRYV(parse_log(log, storage));
   CFD_TRYV(parse_retention(retention));
   CFD_TRYV(parse_peers(peers, instance_name));
+  RelayCfg relay;
+  CFD_TRYV(parse_peer_listener(relay.peer_listener, tls));
+  CFD_TRYV(parse_edges(relay.edges, instance_name));
+  CFD_TRYV(check_relay(relay, peers));
 
   return Config(std::move(instance_name), std::move(storage), std::move(rest), std::move(tls),
-                std::move(auth), std::move(log), retention, std::move(peers), std::move(warnings_));
+                std::move(auth), std::move(log), retention, std::move(peers), std::move(warnings_),
+                std::move(relay));
 }
 
 }  // namespace confide::config::detail

@@ -21,6 +21,9 @@ struct Caller {
   std::string name;       // user name, or the peer's server name
   bool is_peer = false;   // authenticated with the peer token (/internal/*)
   bool is_admin = false;  // member of auth.admin_group on an /admin/* route
+  // Peer pushes through edges: the edges named in X-Confide-Via ("edge1,
+  // edge2"), recorded in the `received` event (edge_arch.md §10.3).
+  std::string via{};
 };
 
 struct CreateRequest {

@@ -274,7 +274,15 @@ std::string encode_status(const ServerStatus& status) {
   json::array peers;
   peers.reserve(status.peers.size());
   for (const auto& p : status.peers) {
-    peers.push_back(json::object{{"name", p.name}, {"host", p.host}, {"port", p.port}});
+    json::object peer{{"name", p.name}, {"host", p.host}, {"port", p.port}};
+    if (!p.via.empty()) {
+      json::array via;
+      for (const auto& v : p.via) {
+        via.emplace_back(v);
+      }
+      peer["via"] = std::move(via);
+    }
+    peers.push_back(std::move(peer));
   }
   json::object counts;
   for (const auto& [state, n] : status.transactions) {

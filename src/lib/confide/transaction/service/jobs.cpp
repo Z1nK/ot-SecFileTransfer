@@ -37,7 +37,8 @@ Result<Transaction> TransactionService::outgoing(const common::TransactionId& id
   return std::move(*tx);
 }
 
-Result<void> TransactionService::mark_delivered(const common::TransactionId& id) {
+Result<void> TransactionService::mark_delivered(const common::TransactionId& id,
+                                                std::string_view via) {
   CFD_TRY(mu, lock_existing(id));
   const std::scoped_lock lock(*mu);
 
@@ -54,6 +55,7 @@ Result<void> TransactionService::mark_delivered(const common::TransactionId& id)
   auto ev = event_for(BizEventType::forwarded, *tx, Caller{.name = "system", .is_peer = false});
   ev.file_count = static_cast<std::uint32_t>(tx->files.size());
   ev.total_bytes = tx->total_bytes();
+  ev.via = std::string{via};
   blog_.record(ev);
   return {};
 }

@@ -194,13 +194,17 @@ Result<void> Parser::parse_peers(std::vector<PeerCfg>& out, const std::string& i
     if (!p.is_table()) {
       return invalid(std::format("{}: expected a table", where));
     }
-    warn_unknown(p, where + ".", {"name", "host", "port", "token", "accept_token"});
+    warn_unknown(p, where + ".",
+                 {"name", "host", "port", "token", "accept_token", "via", "ca", "cert_name"});
     PeerCfg peer;
     CFD_TRYV(get(p, "name", where, peer.name));
     CFD_TRYV(get(p, "host", where, peer.host));
     CFD_TRYV(get(p, "port", where, peer.port));
     CFD_TRYV(get(p, "token", where, peer.token));
     CFD_TRYV(get(p, "accept_token", where, peer.accept_token));
+    CFD_TRYV(get(p, "via", where, peer.via));
+    CFD_TRYV(get(p, "ca", where, peer.ca));
+    CFD_TRYV(get(p, "cert_name", where, peer.cert_name));
     if (!is_valid_name(peer.name)) {
       return invalid(
           std::format("{}.name: '{}' must be 1-64 chars of [A-Za-z0-9._-]", where, peer.name));
@@ -211,8 +215,15 @@ Result<void> Parser::parse_peers(std::vector<PeerCfg>& out, const std::string& i
     if (!seen.insert(peer.name).second) {
       return invalid(std::format("{}.name: duplicate peer '{}'", where, peer.name));
     }
-    if (peer.host.empty()) {
-      return invalid(std::format("{}.host is required", where));
+    // Through edges, siteA never connects to the peer itself (§4.3).
+    if (peer.host.empty() && peer.via.empty()) {
+      return invalid(std::format("{}.host is required (or via, to push through edges)", where));
+    }
+    if (peer.cert_name.empty()) {
+      peer.cert_name = peer.host;
+    }
+    if (!peer.ca.empty() && peer.cert_name.empty()) {
+      return invalid(std::format("{}: ca needs cert_name (or host)", where));
     }
     if (peer.port == 0) {
       return invalid(std::format("{}.port must be in [1, 65535]", where));

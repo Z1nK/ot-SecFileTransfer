@@ -95,3 +95,30 @@ port = 8080
 # different pair for every peer.
 token = "<secret we send to siteB = siteB's accept_token for siteA>"
 accept_token = "<secret siteB sends to us = siteB's token for siteA>"
+# Through confide-edge relays instead (edge_arch.md): leave host/port out
+# and list the edges to try, in order. The peer tokens above stay as they are.
+# via = ["edge1", "edge1b"]
+# Direct, with mutual TLS on the peer's [peer_listener]: the CA that signs
+# siteB's certificate, and the name in it (default: host).
+# ca = "/etc/confide/trust/org2-ca.pem"
+# cert_name = "siteb.example.org"
+
+# Peer listener: /internal (server-to-server) on its own port, where every
+# caller must present a client certificate of a configured [[edge]], or of
+# a [[peer]] with `ca`. /internal then leaves the user port. Its certificate
+# is also our client certificate towards edges and mTLS peers, so it needs
+# extendedKeyUsage serverAuth and clientAuth. cert/key default to [tls].
+# [peer_listener]
+# bind = "0.0.0.0"
+# port = 8443
+# cert = "/etc/confide/tls/peer.pem"
+# key  = "/etc/confide/tls/peer.key"
+
+# An edge relay we push through (named in a peer's `via`), and accept
+# pushes from on the peer listener.
+# [[edge]]
+# name = "edge1"
+# host = "edge1.dmz.example.org"
+# port = 8443
+# ca = "/etc/confide/trust/org1-ca.pem"     # who may sign edge1's certificate
+# cert_name = "edge1.dmz.example.org"       # default: host

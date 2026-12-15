@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -144,12 +145,49 @@ inline constexpr std::size_t kMinPeerTokenLength = 32;
 // least kMinPeerTokenLength visible ASCII characters, not starting with
 // "ftu_" or "fta_" (user and admin tokens), and every secret appears once across all peers:
 // the accept_token alone tells which peer is calling.
+//
+// `via` (edge_arch.md §4.3): names of [[edge]] blocks to push through, tried
+// in order; host/port are then not needed. `ca` and `cert_name` identify the
+// peer on our [peer_listener] when it connects directly (mTLS, §5.3), and
+// verify it when we push to it directly; cert_name defaults to host.
 struct PeerCfg {
   std::string name;
   std::string host;
   uint16_t port = 8080;
   std::string token;
   std::string accept_token;
+  std::vector<std::string> via{};
+  std::filesystem::path ca{};
+  std::string cert_name{};
+};
+
+// `[peer_listener]` (edge_arch.md §5.2): a second HTTPS listener for
+// /internal only, where every caller must present a client certificate
+// from a configured [[edge]] or [[peer]]. Its cert/key (default: the [tls]
+// files) are also presented as client certificate on our own pushes, so
+// they need both serverAuth and clientAuth.
+struct PeerListenerCfg {
+  std::string bind = "0.0.0.0";
+  uint16_t port = 8443;
+  std::filesystem::path cert_path;
+  std::filesystem::path key_path;
+  uint32_t threads = 0;  // 0 = like rest.threads
+};
+
+// `[[edge]]`: a confide-edge we push through (named in a peer's `via`) and
+// accept pushes from on the peer listener.
+struct EdgeCfg {
+  std::string name;
+  std::string host;
+  uint16_t port = 8443;
+  std::filesystem::path ca;  // CA that signs the edge's certificate
+  std::string cert_name;     // name in it; defaults to host
+};
+
+// Edge relay settings, grouped so that Config's constructor stays short.
+struct RelayCfg {
+  std::optional<PeerListenerCfg> peer_listener{};
+  std::vector<EdgeCfg> edges{};
 };
 
 // Immutable typed view of a parsed TOML config file. Construct only via
@@ -158,7 +196,7 @@ class Config {
 public:
   Config(std::string instance_name, StorageCfg storage, RestCfg rest, TlsCfg tls, AuthCfg auth,
          LogCfg log, RetentionCfg retention, std::vector<PeerCfg> peers = {},
-         std::vector<std::string> warnings = {})
+         std::vector<std::string> warnings = {}, RelayCfg relay = {})
       : instance_name_(std::move(instance_name))
       , storage_(std::move(storage))
       , rest_(std::move(rest))
@@ -167,7 +205,8 @@ public:
       , log_(std::move(log))
       , retention_(retention)
       , peers_(std::move(peers))
-      , warnings_(std::move(warnings)) {}
+      , warnings_(std::move(warnings))
+      , relay_(std::move(relay)) {}
 
   const std::string& instance_name() const { return instance_name_; }
   const StorageCfg& storage() const { return storage_; }
@@ -177,6 +216,18 @@ public:
   const LogCfg& log() const { return log_; }
   const RetentionCfg& retention() const { return retention_; }
   const std::vector<PeerCfg>& peers() const { return peers_; }
+  // Set when /internal is served on its own mTLS listener.
+  const std::optional<PeerListenerCfg>& peer_listener() const { return relay_.peer_listener; }
+  const std::vector<EdgeCfg>& edges() const { return relay_.edges; }
+
+  const EdgeCfg* find_edge(std::string_view name) const {
+    for (const auto& e : relay_.edges) {
+      if (e.name == name) {
+        return &e;
+      }
+    }
+    return nullptr;
+  }
 
   // nullptr if no peer/user with that name is configured (FR-13).
   const PeerCfg* find_peer(std::string_view name) const {
@@ -223,6 +274,7 @@ private:
   RetentionCfg retention_;
   std::vector<PeerCfg> peers_;
   std::vector<std::string> warnings_;
+  RelayCfg relay_;
 };
 
 class ConfigLoader {

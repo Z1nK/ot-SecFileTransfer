@@ -204,8 +204,9 @@ public:
   Result<Transaction> outgoing(const common::TransactionId& id) const;
 
   // committed -> delivered, after the peer confirmed the push. Clears
-  // Transaction::forwarding.
-  Result<void> mark_delivered(const common::TransactionId& id);
+  // Transaction::forwarding. `via`: the edge the push went through, for
+  // the `forwarded` event; empty for a direct push.
+  Result<void> mark_delivered(const common::TransactionId& id, std::string_view via = {});
 
   // Records a failed push in Transaction::forwarding, which the sender
   // sees (the error code; err.detail only goes to the business log).

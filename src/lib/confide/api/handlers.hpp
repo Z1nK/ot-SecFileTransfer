@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace confide::api {
 
@@ -14,6 +15,10 @@ struct HandlerOptions {
   // Largest file (X-Upload-Length); 0 = no limit. The server's body limit
   // only sees one request, and a resumed file arrives in several.
   std::uint64_t max_upload_bytes = 0;
+  // This server's instance_name. /internal requests that name another
+  // destination (X-Confide-Destination, edge_arch.md §4.1) are refused with
+  // 422 `unknown_destination`; empty = no check (tests).
+  std::string local_server{};
 };
 
 // Translates REST calls into TransactionService calls and errors into status
@@ -28,7 +33,17 @@ public:
                       logging::TechLog& tlog, HandlerOptions options = {});
 
   // Adds every route below to `router`; the handlers must outlive it.
+  // register_routes() = register_user_routes() + register_internal_routes(),
+  // for a server that serves both on one port.
   Result<void> register_routes(Router& router);
+  // /transactions/* (Access::user), for the user listener.
+  Result<void> register_user_routes(Router& router);
+  // /internal/* (Access::peer), for the peer listener (edge_arch.md §5.2).
+  // Before the handler runs, the relay headers are checked: an unknown
+  // X-Confide-Relay version is 400 `validation`, another server's name in
+  // X-Confide-Destination is 422 `unknown_destination`, and X-Confide-Via
+  // goes into Caller::via.
+  Result<void> register_internal_routes(Router& router);
 
   // --- Users (Access::user) -----------------------------------------------
 
@@ -90,6 +105,15 @@ public:
   // GET lets a forwarder that retries see how far an earlier push got.
 
 private:
+  using Method = asio::awaitable<void> (TransactionHandlers::*)(RequestContext&);
+  Result<void> add_routes(Router& router, bool internal);
+  Result<void> check_relay_headers(RequestContext& ctx) const;
+  // check_relay_headers(), then `fn`. Not a coroutine: GCC 14 crashes on
+  // `co_await (this->*fn)(ctx)` (internal compiler error in gimplify).
+  asio::awaitable<void> internal_call(RequestContext& ctx, Method fn);
+  // fail() with an error it owns, for internal_call().
+  asio::awaitable<void> fail_owned(RequestContext& ctx, common::Error err);
+
   // Parses the {id} / {path*} parameters; `validation` (400) if malformed.
   static Result<common::TransactionId> id_param(const RequestContext& ctx);
   static Result<common::RelativePath> path_param(const RequestContext& ctx);

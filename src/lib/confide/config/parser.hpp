@@ -71,6 +71,11 @@ private:
   Result<void> parse_log(LogCfg& out, const StorageCfg& storage);
   Result<void> parse_retention(RetentionCfg& out);
   Result<void> parse_peers(std::vector<PeerCfg>& out, const std::string& instance_name);
+  // parser/relay.cpp: [peer_listener], [[edge]], and the checks between
+  // them and the peers' via / ca / cert_name.
+  Result<void> parse_peer_listener(std::optional<PeerListenerCfg>& out, const TlsCfg& tls);
+  Result<void> parse_edges(std::vector<EdgeCfg>& out, const std::string& instance_name);
+  Result<void> check_relay(const RelayCfg& relay, std::vector<PeerCfg>& peers);
 
   // Thin wrappers over config/toml_util.hpp, shared with the edge config.
   static Result<const toml::value*> section(const toml::value& tbl, const std::string& key) {

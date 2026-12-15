@@ -1,7 +1,10 @@
 #include <api/handlers.hpp>
+#include <api/json.hpp>
 #include <api/server.hpp>
 #include <forwarder/forwarder.hpp>
 #include <gtest/gtest.h>
+#include <net/tls_trust.hpp>
+#include <test_pki.hpp>
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
@@ -157,7 +160,9 @@ protected:
           return std::unexpected(Error::make(ErrCode::unknown_destination, "no such user"));
         },
         nullptr);
-    handlers_ = std::make_unique<TransactionHandlers>(site_b_->service, site_b_->blog, tlog_);
+    handlers_ = std::make_unique<TransactionHandlers>(
+        site_b_->service, site_b_->blog, tlog_,
+        confide::api::HandlerOptions{.local_server = "siteB"});
     ASSERT_TRUE(handlers_->register_routes(router_));
     server_ = std::make_unique<HttpServer>(
         ServerOptions{.bind = "127.0.0.1", .port = 0, .threads = 2}, router_, auth_, tlog_);
@@ -596,4 +601,187 @@ TEST_F(ForwarderTest, StopAbortsAStalledPush) {
   forwarder_->stop();
   EXPECT_LT(std::chrono::steady_clock::now() - start, 5s);
   EXPECT_EQ(state_on_a(tx.id), State::committed);
+}
+
+// --- Edge relay (edge_arch.md §4) --------------------------------------------
+
+using confide::forwarder::Hop;
+
+namespace {
+
+// siteB's own API standing in for an edge: same answers (E-7).
+Hop edge_at(const std::string& name, const std::string& port) {
+  return Hop{.name = name, .url = ServerUrl{.tls = false, .host = "127.0.0.1", .port = port}};
+}
+
+}  // namespace
+
+TEST_F(ForwarderTest, ViaFailsOverToTheNextEdgeAndRecordsIt) {
+  forwarder_ = std::make_unique<Forwarder>(
+      site_a_->service, site_a_->store, tlog_,
+      ForwarderOptions{
+          .peers = {Peer{.name = "siteB",
+                         .url = {},
+                         .token = "a-to-b",
+                         .via = {edge_at("edge-down", closed_port()),
+                                 edge_at("edge-up", std::to_string(server_->port()))}}},
+          .io_timeout = 5s,
+      });
+  const auto tx = send({{"a.txt", "hello"}});
+  const auto res = forwarder_->push(tx.id);
+  ASSERT_TRUE(res.has_value()) << res.error().detail;
+  EXPECT_EQ(state_on_a(tx.id), State::delivered);
+  EXPECT_EQ(read_on_b(tx.id, "a.txt"), "hello");
+  EXPECT_TRUE(lines_->contains("edge edge-down unavailable"));
+  EXPECT_TRUE(site_a_->events->contains(R"("event":"forwarded")"));
+  EXPECT_TRUE(site_a_->events->contains(R"("via":"edge-up")"));
+}
+
+TEST_F(ForwarderTest, AllEdgesDownIsTransient) {
+  forwarder_ = std::make_unique<Forwarder>(
+      site_a_->service, site_a_->store, tlog_,
+      ForwarderOptions{
+          .peers = {Peer{.name = "siteB",
+                         .url = {},
+                         .token = "a-to-b",
+                         .via = {edge_at("e1", closed_port()), edge_at("e2", closed_port())}}},
+          .io_timeout = 2s,
+      });
+  const auto tx = send({{"a.txt", "hello"}});
+  const auto res = forwarder_->push(tx.id);
+  ASSERT_FALSE(res.has_value());
+  EXPECT_EQ(res.error().code, ErrCode::unavailable);
+  EXPECT_TRUE(Forwarder::is_transient(res.error().code));
+}
+
+class RelayHeaderTest : public ForwarderTest {
+protected:
+  // A peer client to siteB that sends `headers` with every request.
+  confide::net::HttpClient client(std::vector<std::pair<std::string, std::string>> headers) {
+    auto c = confide::net::HttpClient::create(
+        ServerUrl{.tls = false, .host = "127.0.0.1", .port = std::to_string(server_->port())},
+        {.io_timeout = 5s, .extra_headers = std::move(headers)});
+    EXPECT_TRUE(c);
+    c->set_token("a-to-b");
+    return std::move(*c);
+  }
+  std::string receive_body(const Transaction& tx) {
+    return confide::api::encode_receive(ReceiveRequest{.id = tx.id,
+                                                       .sender = tx.sender,
+                                                       .target_user = tx.target_user,
+                                                       .created_at = tx.created_at,
+                                                       .expires_at = tx.expires_at});
+  }
+};
+
+TEST_F(RelayHeaderTest, AnotherDestinationIsRefused) {
+  const auto tx = send({});
+  auto c = client({{"X-Confide-Destination", "siteC"}, {"X-Confide-Relay", "1"}});
+  auto res = c.call(boost::beast::http::verb::post, "/internal/transactions", receive_body(tx));
+  ASSERT_FALSE(res);
+  EXPECT_EQ(res.error().code, ErrCode::unknown_destination);
+  EXPECT_EQ(res.error().detail, "this is siteB, not siteC");
+  EXPECT_FALSE(Forwarder::is_transient(res.error().code));
+}
+
+TEST_F(RelayHeaderTest, UnknownRelayVersionIsRefused) {
+  const auto tx = send({});
+  auto c = client({{"X-Confide-Destination", "siteB"}, {"X-Confide-Relay", "2"}});
+  auto res = c.call(boost::beast::http::verb::post, "/internal/transactions", receive_body(tx));
+  ASSERT_FALSE(res);
+  EXPECT_EQ(res.error().code, ErrCode::validation);
+}
+
+TEST_F(RelayHeaderTest, ViaIsRecordedWhenReceived) {
+  const auto tx = send({});
+  auto c = client({{"X-Confide-Destination", "siteB"},
+                   {"X-Confide-Relay", "1"},
+                   {"X-Confide-Via", "edge1, edge2"}});
+  ASSERT_TRUE(c.call(boost::beast::http::verb::post, "/internal/transactions", receive_body(tx)));
+  ASSERT_TRUE(c.call(boost::beast::http::verb::post,
+                     std::format("/internal/transactions/{}/commit", tx.id.str())));
+  EXPECT_TRUE(site_b_->events->contains(R"("event":"received")"));
+  EXPECT_TRUE(site_b_->events->contains(R"("via":"edge1, edge2")"));
+}
+
+// siteB's peer listener: client certificates from siteA's CA only (§5.2).
+class PeerListenerTest : public ForwarderTest {
+protected:
+  void SetUp() override {
+    ForwarderTest::SetUp();
+    pki_dir_ = dir_ / "pki";
+    fs::create_directories(pki_dir_);
+    pki_.emplace(pki_dir_);
+    org1_ = pki_->make_ca("org1-ca");
+    org2_ = pki_->make_ca("org2-ca");
+    sitea_ = pki_->make_cert("sitea", "org1-ca", "sitea.org1.test");
+    siteb_ = pki_->make_cert("siteb", "org2-ca", "siteb.org2.test");
+
+    auto trust = confide::net::NeighborTrust::create(
+        {{.name = "siteA", .ca = org1_.cert, .cert_name = "sitea.org1.test"}});
+    ASSERT_TRUE(trust);
+    auto tls = confide::net::make_server_context(siteb_.cert, siteb_.key);
+    ASSERT_TRUE(tls);
+    ASSERT_TRUE((*trust)->require_client_certificates(**tls));
+    peer_server_ = std::make_unique<HttpServer>(
+        ServerOptions{.bind = "127.0.0.1", .port = 0, .threads = 2, .tls = *tls,
+                      .client_trust = *trust},
+        router_, auth_, tlog_);
+    ASSERT_TRUE(peer_server_->start());
+  }
+  void TearDown() override {
+    forwarder_.reset();
+    peer_server_.reset();
+    pki_.reset();
+    ForwarderTest::TearDown();
+  }
+
+  void mtls_forwarder(std::optional<confide::test::CertFiles> client) {
+    forwarder_ = std::make_unique<Forwarder>(
+        site_a_->service, site_a_->store, tlog_,
+        ForwarderOptions{
+            .peers = {Peer{.name = "siteB",
+                           .url = ServerUrl{.tls = true,
+                                            .host = "127.0.0.1",
+                                            .port = std::to_string(peer_server_->port())},
+                           .token = "a-to-b",
+                           .ca = org2_.cert,
+                           .server_name = "siteb.org2.test"}},
+            .client_cert = client ? std::optional{client->cert} : std::nullopt,
+            .client_key = client ? std::optional{client->key} : std::nullopt,
+            .io_timeout = 5s,
+        });
+  }
+
+  fs::path pki_dir_;
+  std::optional<confide::test::TestPki> pki_;
+  confide::test::CertFiles org1_, org2_, sitea_, siteb_;
+  std::unique_ptr<HttpServer> peer_server_;
+};
+
+TEST_F(PeerListenerTest, PushWithAClientCertificate) {
+  mtls_forwarder(sitea_);
+  const auto tx = send({{"a.txt", "over mTLS"}});
+  const auto res = forwarder_->push(tx.id);
+  ASSERT_TRUE(res.has_value()) << res.error().detail;
+  EXPECT_EQ(read_on_b(tx.id, "a.txt"), "over mTLS");
+}
+
+TEST_F(PeerListenerTest, NoClientCertificateIsRefused) {
+  mtls_forwarder(std::nullopt);
+  const auto tx = send({{"a.txt", "x"}});
+  const auto res = forwarder_->push(tx.id);
+  ASSERT_FALSE(res.has_value());
+  EXPECT_EQ(res.error().code, ErrCode::unavailable);
+  EXPECT_TRUE(eventually([&] { return lines_->contains("peer listener"); }));
+}
+
+// org2 signs siteB, so its CA is trusted by nobody for siteA's name here;
+// and siteB's own certificate names no neighbour.
+TEST_F(PeerListenerTest, CertificateOfTheWrongNeighbourIsRefused) {
+  auto forged = pki_->make_cert("forged", "org2-ca", "sitea.org1.test");
+  mtls_forwarder(forged);
+  const auto tx = send({{"a.txt", "x"}});
+  ASSERT_FALSE(forwarder_->push(tx.id).has_value());
+  EXPECT_FALSE(site_b_->service.get(bob_, tx.id).has_value());
 }
