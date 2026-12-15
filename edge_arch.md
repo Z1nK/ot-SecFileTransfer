@@ -105,7 +105,7 @@ Selection per request: take the first next hop that is not marked down; on a con
 Rules:
 - Unknown destination with no `*` route → `422 unknown_destination` (non-transient in the forwarder, so it shows up as an error for the sender).
 - `X-Confide-Via` already contains this edge's name, or has more than `max_hops` names (default 4) → `422 unknown_destination` with detail "routing loop via edge1, edge2". Not transient: a loop is a config error and must be seen, not retried forever.
-- One push attempt uses one upstream connection, and the edge pairs it with one downstream connection for its whole life. All requests of one attempt therefore take the same path, keep their order, and the state in §6.3 lives on that pair of connections only.
+- The edge pairs each upstream connection with one downstream connection for its whole life, so requests on it keep their order. A push attempt may use several connections at once (parallel file uploads, §6.5); each is relayed on its own, and the edge needs no state across them in `end_to_end` mode. Every connection of one attempt must reach the same destination, which the sender guarantees by naming it in every request.
 
 ### 4.3 Sending server side
 
@@ -319,8 +319,9 @@ On the destination, `via` on a `[[peer]]` can also be enforced: siteB accepts si
 
 Sustained throughput is always the speed of the slowest leg; no buffer changes that. The buffer helps when:
 - a leg is **bursty or jittery** (WAN, shared link): the buffer keeps the slow leg busy through gaps in the fast one;
-- there is **high latency on one leg** and many small files: in `buffered` mode the sender does not wait one full round trip through both legs per file;
-- the **upstream should be released quickly**: a transaction that fits in the buffer leaves the sending server at the speed of the fast leg, and that server's single forwarder worker can move on to the next transaction.
+- the **upstream should be released quickly**: in `buffered` mode, a transaction that fits in the buffer leaves the sending server at the speed of the fast leg, even though its delivery takes as long as before.
+
+It does **not** remove the per-file round trip on a high-latency leg: the sender still waits for the edge after each file, and the edge still uploads files one at a time to the next hop. Many small files over a long round trip need parallel uploads instead (§6.5).
 
 When the buffer is full, the edge stops reading from upstream, and TCP flow control slows the sender down to the slow leg's speed. Nothing is dropped and nothing spills to disk (details in §6.4).
 
@@ -356,7 +357,7 @@ drain_grace_s = 300              # buffered mode: keep draining after upstream l
 | Mode | PUT answered to upstream when | Commit | Use when |
 |------|-------------------------------|--------|----------|
 | `end_to_end` (default, minimum) | the destination answered the PUT; its answer is relayed | relayed | Simplest. The buffer only smooths jitter. |
-| `buffered` | the edge has the **whole remaining body** in its queue (only when it fits in the connection's cap; otherwise it falls back to `end_to_end` for that file). Answer: `201` with `{"path","size","sha256"}`, the same as a server's (E-7), rebuilt by the edge from the request path and its `X-Upload-Length` / `X-Checksum-SHA256` headers. Only a log line on the edge says it was an early answer. | The edge holds the commit until every earlier file of this connection has drained with `201` from downstream, then relays it. If any drain failed, it answers the commit with `503`. | High-latency or slow far leg, many files, upstream should be released quickly. |
+| `buffered` (later, only if measurements justify it, §6.5) | the edge has the **whole remaining body** in its queue (only when it fits in the connection's cap; otherwise it falls back to `end_to_end` for that file). Answer: `201` with `{"path","size","sha256"}`, the same as a server's (E-7), rebuilt by the edge from the request path and its `X-Upload-Length` / `X-Checksum-SHA256` headers. Only a log line on the edge says it was an early answer. | The edge holds the commit until every earlier file of this connection has drained with `201` from downstream, then relays it. If any drain failed, it answers the commit with `503`. | High-latency or slow far leg, many files, upstream should be released quickly. |
 
 Why `buffered` is safe: an early `201` for a file means only "the edge has it in RAM". The transaction is still `committed` (not `delivered`) on the sender until the destination confirms the commit (E-2). If the edge dies or a drain fails, the commit fails, the forwarder retries, the retry's `POST` gets `409` from the destination, and the forwarder asks the destination for each file's offset and sends only the rest (E-4, the code path that already exists in `Forwarder::push`).
 
@@ -422,6 +423,51 @@ initial_conn_bytes = "16MiB"     # cap before the first rate is measured
 sender_io_timeout_s = 300        # what the senders use; max_drain_s must stay well below
 stall_s = 60                     # no downstream progress this long -> abort, sender retries
 ```
+
+### 6.5 Typical deployment: remote sites over VPN
+
+The expected main case is a remote site behind a VPN, and the edge plus the main servers inside the main site:
+
+```
+siteA (remote) <── VPN: RTT 65..250 ms, bandwidth varies ──> edge (main site) <── LAN: < 1 ms, fast ──> siteB (main site)
+```
+
+The VPN is usually the slower leg, but not always (a busy main-site network, a good VPN). The table assumes 2 ms of work at the destination per file.
+
+| Transfer | Direction | `end_to_end`, one connection | `buffered`, one connection | `end_to_end`, 8 parallel uploads |
+|----------|-----------|-----------------------------|----------------------------|----------------------------------|
+| 1000 files × 10 KB, VPN 65 ms | either | ≈ 67 s | ≈ 67 s | ≈ 9 s |
+| 1000 files × 10 KB, VPN 100 ms | either | ≈ 102 s | ≈ 102 s | ≈ 13 s |
+| 1000 files × 10 KB, VPN 250 ms | either | ≈ 252 s | ≈ 252 s | ≈ 32 s |
+| 200 MB, VPN 10 MB/s | siteB → siteA | sender busy 20 s, delivered in 20 s | sender free after ~2 s, delivered in 20 s | delivered in 20 s (bandwidth-bound) |
+| 10 GB, VPN 10 MB/s | either | ≈ 17 min | ≈ 17 min | ≈ 17 min, unless one TCP stream cannot fill the VPN (below) |
+
+Why `buffered` mode gains nothing here:
+- **siteA → siteB:** the slow leg comes first. The sender waits for the edge's answer across the VPN after each file, early answer or not, and the edge drains each file at once onto the fast LAN. The buffer stays almost empty.
+- **siteB → siteA:** the slow leg comes last. The edge uploads files to siteA one at a time across the VPN, so delivery takes as long as before. siteB is freed sooner, but one forwarder worker per peer gives the same benefit without the edge's commit barrier.
+
+What helps instead, in order:
+
+1. **Parallel file uploads in the forwarder** (`parallel_files`, default 4, up to 8 per push). Files of a transaction are independent PUTs that already resume on their own (FR-15). The forwarder sends N of them at once on N connections and sends the commit when all are done. This divides the per-file round trip on **every** leg by N, in both directions, and needs nothing new on the edge in `end_to_end` mode.
+2. **One forwarder worker per peer**, so a slow VPN site does not hold up pushes to the others.
+3. **TCP tuning on the VPN-facing hosts** (edge and remote servers), documented in the packaging notes. One TCP stream carries at most window ÷ RTT. With the common Linux maximum receive window of 6 MiB, that is about 97 MB/s at 65 ms, 63 MB/s at 100 ms and 25 MB/s at 250 ms; packet loss on a VPN lowers it far more. Two changes:
+   - raise `net.core.rmem_max` / `wmem_max` and `net.ipv4.tcp_rmem` / `tcp_wmem` to at least bandwidth × RTT;
+   - use BBR congestion control (`net.ipv4.tcp_congestion_control = bbr`), which keeps much more throughput on long, slightly lossy links than the default CUBIC.
+4. **The edge itself helps a little.** Each leg is its own TCP connection, so loss on the VPN is recovered over the VPN's RTT only, not over the whole path.
+
+Uploading parts of **one large file** over several connections would need a change in how the server assembles a file (today it appends to `partial/` in order). It is only worth doing if measurements show that one tuned TCP stream cannot fill a VPN.
+
+The memory buffer (§6.2–6.4) is still needed in this setup. It is what lets a fast leg wait for a slow one without losing data, and it absorbs the VPN's ups and downs. Its size per connection follows the VPN's speed: about 1.2 GB at 10 MB/s with `max_drain_s = 120`.
+
+How to check a VPN before choosing settings:
+
+```bash
+iperf3 -c <edge> -t 30          # one TCP stream
+iperf3 -c <edge> -t 30 -P 8     # eight streams
+ping -c 50 <edge>               # RTT and loss
+```
+
+If eight streams are much faster than one, the VPN is limited by TCP per stream, not by bandwidth: parallel uploads and the tuning above will help.
 
 ## 7. Request Flow (buffered mode, one edge)
 
@@ -554,7 +600,7 @@ Compatibility: an edge relays requests without understanding them beyond the hea
 |-------|--------|
 | `config` | `[peer_listener]` (bind, port, cert/key defaulting to `[tls]`); `[[edge]]` blocks; `via`, `ca`, `cert_name` on `[[peer]]` |
 | `api` / `HttpServer` | Second listener for `/internal` only, client certificate required and mapped to a neighbour (§5.3); `/internal` removed from the user port when `[peer_listener]` is set |
-| `forwarder` | If the peer has `via`: connect to the first reachable edge, present the peer certificate (mTLS), add `X-Confide-Destination`, keep the Bearer peer token. Optional later: one worker per peer, so a slow destination does not block the others. |
+| `forwarder` | If the peer has `via`: connect to the first reachable edge, present the peer certificate (mTLS), add `X-Confide-Destination`, keep the Bearer peer token. Phase 2: one worker per peer, so a slow destination does not block the others, and `parallel_files` uploads per push (§6.5). |
 | `api` (`/internal` handlers) | Reject `X-Confide-Destination` ≠ own name with `422 unknown_destination` |
 | `net::HttpClient` | Present a client certificate; verify the server against a per-neighbour CA and `cert_name`. API answers need no change (E-7) |
 | Tests | Integration test: siteA → edge → siteB; kill the edge mid-file and check resume through a second edge |
@@ -564,9 +610,9 @@ Compatibility: an edge relays requests without understanding them beyond the hea
 | Phase | Content | Done when |
 |-------|---------|-----------|
 | 1 — minimum | `confide-edge` executable and `confide-edge` package (.deb/.rpm, unit, config example); relay of `/internal` in `end_to_end` mode, static routes with failover list, mTLS with per-neighbour CA + `send_to` policy, server `[peer_listener]`, chunk pool with budgets, nothing on disk, status endpoint, server-side `via` | The package installs on a host without `confide` and starts with no writable path; a 10 GB transaction goes siteA → edge → siteB with flat edge memory; an edge killed mid-transfer causes a resumed, correct delivery |
-| 2 | `buffered` ack mode with commit barrier and drain grace | Many-small-files benchmark over a high-latency link is clearly faster than phase 1 |
+| 2 | Forwarder: `parallel_files` uploads and one worker per peer; TCP tuning guide for VPN-facing hosts (§6.5) | 1000 small files over a 100 ms link take under 20 s; a slow peer does not delay pushes to other peers |
 | 3 | Multi-hop (edge → edge), `Via` loop and hop-limit checks | siteA → edge1 → edge2 → siteD works and a misconfigured loop is reported |
-| Later | CRL / OCSP checks, signed manifests / payload encryption end to end, user API relay for `ftc` across zones, per-route bandwidth limits | — |
+| Later | `buffered` ack mode with commit barrier and drain grace, only if measurements show a gain that parallel uploads do not give; parallel parts of one large file; CRL / OCSP checks, signed manifests / payload encryption end to end, user API relay for `ftc` across zones, per-route bandwidth limits | — |
 
 ## 12. Alternatives Considered
 
@@ -581,7 +627,7 @@ Compatibility: an edge relays requests without understanding them beyond the hea
 
 1. ~~mTLS or hop tokens?~~ Decided: mTLS from phase 1, a CA per neighbour, separate peer port (§5). Still to ask: does the org publish a CRL, and can it issue a confide-only sub-CA?
 2. ~~Both directions by default?~~ Decided: no. Each direction is allowed explicitly per neighbour with `send_to`, with `["*"]` as an explicit "anything routable" (§5.4).
-3. Is there a target buffer size and link profile (bandwidth, RTT on each leg)? It decides whether `buffered` mode is worth doing in phase 2.
+3. ~~Link profile?~~ Known: remote sites over VPN (RTT 65–250 ms) to an edge in the main site, fast LAN behind it (§6.5). `buffered` mode moved to "later"; phase 2 is parallel uploads and one worker per peer. Still to measure per VPN: bandwidth with one and with eight streams, and loss (`iperf3`, `ping`), to set `parallel_files`, TCP buffers and `max_bytes`.
 4. Should the edge also relay the user API for `ftc` clients in zones without their own server, or does every zone get a server?
 5. Are unidirectional gateways (data diodes) in scope anywhere? HTTP needs a return channel, so they would need a separate design.
 
