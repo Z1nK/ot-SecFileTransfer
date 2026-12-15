@@ -18,6 +18,7 @@ set(PROJECT_NAMESPACE confide)
 option(WITH_GOOGLE_TEST "Whether to build Google test" ON)
 option(WITH_LDAP "Whether to build LDAP authentication support (needs OpenLDAP)" ON)
 option(WITH_EXAMPLES "Whether to build the example-* programs" ON)
+option(BUILD_EDGE "Whether to build confide-edge, the zone boundary relay (Linux only)" ON)
 
 set(CMAKE_MODULE_PATH ${CMAKE_CURRENT_LIST_DIR}/cmake/modules)
 set(CMAKE_CONFIG_PATH ${CMAKE_CURRENT_LIST_DIR}/cmake/configs)

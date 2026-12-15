@@ -9,6 +9,10 @@ add_subdirectory(net)
 add_subdirectory(api)
 add_subdirectory(forwarder)
 
+if(BUILD_EDGE AND UNIX AND NOT APPLE)
+  add_subdirectory(edge)
+endif()
+
 if(WITH_LDAP)
   add_subdirectory(ldapclient)
 endif()
