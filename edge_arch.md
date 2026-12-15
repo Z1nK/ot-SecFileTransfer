@@ -45,7 +45,7 @@ Users and `ftc` never talk to an edge. They use their own zone's server, as toda
 
 | # | Rule | Why |
 |---|------|-----|
-| E-1 | No payload, metadata or tokens are written to disk: no temp files, no swap, no core dumps. Config and TLS keys are read at startup and nothing is written afterwards. | Zone boundary hosts should keep no data at rest. See §8. |
+| E-1 | The edge process writes nothing to disk: no payload, no tokens, no temp files, no swap, no core dumps. Config and TLS keys are read at startup and nothing is written afterwards. Logs (metadata only, never payload or tokens) leave the process on stdout; whether the host keeps them on disk, in RAM, or sends them on is host policy (§10.2). | Zone boundary hosts should keep no data at rest, but must stay auditable. See §8. |
 | E-2 | A transaction becomes `delivered` on the sending server **only after the destination server has answered the commit**. An edge never confirms a commit by itself. | A crashed edge loses only bytes in transit, never a transaction. |
 | E-3 | Routing is **stateless per request**: every `/internal` request names its destination in a header. | An edge can restart or be replaced at any time; a retry can go through another edge. |
 | E-4 | Recovery is end to end: on any failure the sending server's forwarder retries, asks the **destination** how far the earlier push got (existing FR-15 resume) and sends only the rest. Edges keep no recovery state. | Reuses the protocol that already exists; edges stay simple. |
@@ -510,7 +510,7 @@ sequenceDiagram
 | Payload in temp files | No body is ever written to a file; the code has no file-writing path for payload. |
 | Swap | Pool `mlock`ed; systemd `MemorySwapMax=0`; packaging docs recommend hosts without swap. |
 | Core dumps | `prctl(PR_SET_DUMPABLE, 0)` at startup; systemd `LimitCORE=0`. |
-| Logs | Technical log to stdout/stderr (journald) or syslog only. Only metadata: transaction id, origin, destination, sizes, timing, status. File paths are logged only if `log_paths = true` (paths can be sensitive). Never tokens. |
+| Logs | Written to stdout only, never to a file by the edge; metadata only, never payload or tokens (§10.2). |
 | Config holds secrets | Read-only file, `chmod 600`; the edge never writes it. |
 | TLS session tickets / caches | In memory only (OpenSSL defaults, no file cache). |
 
@@ -530,8 +530,48 @@ Systemd unit with `ProtectSystem=strict`, `ReadOnlyPaths=/`, `PrivateTmp=yes` an
 
 ## 10. Observability
 
-- `GET /status` on a **separate management listener** (`[management] bind = "127.0.0.1:9090"` by default, own token), so the relay listener stays identical to a server's `/internal` API (E-7): pool use, per-stream queue sizes, active streams, per-route and per-next-hop counters, next-hop up/down.
-- One log line per relayed transaction attempt: id, origin (upstream name), destination, path through `Via`, bytes, duration, result. This is the edge's audit trail; the business log stays on the servers.
+### 10.1 Status page
+
+`GET /status` on a **separate management listener** (`[management] bind = "127.0.0.1:9090"` by default, own token), so the relay listener stays identical to a server's `/internal` API (E-7): pool use, per-connection queue sizes, active connections, per-route and per-neighbour counters, neighbour up/down, certificate expiry dates.
+
+### 10.2 Logs
+
+A box on a zone boundary must be auditable, so the edge logs, but only metadata, and only to stdout. Three kinds of entries:
+
+| Log | Content | Who needs it |
+|-----|---------|--------------|
+| **Technical** (text, levels debug/info/warn/error) | Startup and config, neighbours going down and up, timeouts, buffer pressure, certificate expiry warnings | Operators |
+| **Relay audit** (JSON, one line per event) | One line when a relayed connection ends: transaction id, neighbour it came from, destination, next hop, `Via`, files, bytes, duration, result | Operators, auditors |
+| **Security** (JSON, same stream, `"event":"denied"`) | Refused handshakes (unknown or expired certificate, name not configured, wrong CA), `send_to` refusals, routing loops, malformed requests: who (certificate name or IP), what, why | Security team / SIEM |
+
+Example lines:
+
+```json
+{"ts":"2026-12-15T10:21:07Z","event":"relayed","tx":"tx-7f3a","from":"siteA","dest":"siteB","next":"siteB","via":["edge1"],"files":12,"bytes":48211933,"ms":5310,"result":"ok"}
+{"ts":"2026-12-15T10:22:41Z","event":"denied","from_ip":"10.0.1.77","cert":"laptop42.org1.test","reason":"certificate name not a configured neighbour"}
+{"ts":"2026-12-15T10:23:02Z","event":"denied","from":"siteB","dest":"siteA-plant","reason":"not in send_to"}
+```
+
+Rules:
+- Never payload, tokens or `Authorization` headers. File paths only with `log_paths = true`, because paths can be sensitive.
+- Refusals are rate-limited per source (first one logged, then one summary line per minute with a count), so a scanner on the network cannot flood the log.
+- `[log] level = "info"`, `format = "json" | "text"` for the technical log.
+
+Where the logs end up is host configuration, not edge code:
+
+| Host setting | Effect |
+|--------------|--------|
+| journald `Storage=persistent` (distribution default) | Logs on the edge's disk, metadata only. Normal choice. |
+| journald `Storage=volatile` | Logs in RAM only, lost on reboot. Strictest "nothing on disk"; use together with forwarding. |
+| Forwarding (rsyslog `omfwd` over TLS, or `systemd-journal-upload`) | Logs sent to the organisation's central log server / SIEM. Recommended for every edge, as for any DMZ host. |
+
+The packaging notes show both settings and a forwarding example.
+
+### 10.3 Audit trail on the servers
+
+The servers already record every transfer in their business logs (`forwarded` on the sender, `received` on the destination). They also record the path: the destination stores the `X-Confide-Via` it received, and the sender stores the edge it used, as a `via` field in those events. So the full path of a transaction (`siteA → edge1 → siteB`) can be seen in the servers' business logs, even if no edge log was kept.
+
+Not planned: edges sending their logs to a confide server. It would add an endpoint, buffering while the server is down, and coupling between products. Standard log forwarding to a SIEM does it better.
 
 ## 11. Implementation Plan
 
@@ -608,6 +648,7 @@ Compatibility: an edge relays requests without understanding them beyond the hea
 | `api` / `HttpServer` | Second listener for `/internal` only, client certificate required and mapped to a neighbour (§5.3); `/internal` removed from the user port when `[peer_listener]` is set |
 | `forwarder` | If the peer has `via`: connect to the first reachable edge, present the peer certificate (mTLS), add `X-Confide-Destination`, keep the Bearer peer token. Phase 2: one worker per peer, so a slow destination does not block the others, and `parallel_files` uploads per push (§6.5). |
 | `api` (`/internal` handlers) | Reject `X-Confide-Destination` ≠ own name with `422 unknown_destination` |
+| `logging` | `via` field in the `forwarded` and `received` business events (§10.3) |
 | `net::HttpClient` | Present a client certificate; verify the server against a per-neighbour CA and `cert_name`. API answers need no change (E-7) |
 | Tests | Integration test: siteA → edge → siteB; kill the edge mid-file and check resume through a second edge |
 
