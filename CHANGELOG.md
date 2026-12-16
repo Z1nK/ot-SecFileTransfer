@@ -11,6 +11,11 @@ Each release is split into two parts:
 
 ## [Unreleased]
 
+### Technical
+
+#### Changed
+- **The server package is now called `confide-server`** (`.deb` and `.rpm`), was `confide`, which users took for the client. No upgrade path from the old name: remove `confide`, install `confide-server` (`/etc/confide/server.toml`, the `confide` user and `/var/lib/confide` stay), then `systemctl enable --now confide-server`, as removing the old package disabled the service.
+
 ## [0.9.0] — 2026-12-11
 
 ### Business logic

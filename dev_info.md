@@ -541,12 +541,13 @@ For each EL release the script:
    preset, `ctest`, and `cpack -G RPM`. vcpkg caches are kept in the Docker
    volume `confide-vcpkg-cache-elN`, so dependencies are compiled only on the
    first run.
-3. Checks the packages: all four exist, `confide-client` has no desktop
+3. Checks the packages: all five exist, `confide-client` has no desktop
    files, and nothing depends on a shared Boost library.
 4. Copies the RPMs to `dist/elN/` (owned by you; the folder is emptied first):
-   `confide`, `confide-utils`, `confide-client` (x86_64) and
-   `confide-client-nautilus` (noarch).
-5. Install-tests them on a clean `rockylinux:N`: first without the Nautilus
+   `confide-server`, `confide-utils`, `confide-client`, `confide-edge`
+   (x86_64) and `confide-client-nautilus` (noarch).
+5. Install-tests them on a clean `rockylinux:N`: `confide-edge` alone (it
+   must not pull in the server), then everything but the Nautilus
    integration, as on a headless VM, then with it.
 
 Behind a TLS-inspecting proxy, the containers must trust the proxy's CA for

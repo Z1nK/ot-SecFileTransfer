@@ -83,7 +83,7 @@ To build the `.rpm` packages for Rocky/Alma Linux 8 and 9 with Docker only, run
 
 ### Installing the package
 
-The `confide` package (`.deb` or `.rpm`) installs:
+The `confide-server` package (`.deb` or `.rpm`) installs:
 
 | Path | |
 |---|---|

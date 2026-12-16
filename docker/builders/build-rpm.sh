@@ -2,7 +2,7 @@
 # Build the confide RPMs locally, the same way the `build-rpm` / `test-rpm`
 # jobs in .github/workflows/release.yaml do, but from the current working tree
 # (uncommitted changes included). Packages are copied to <repo>/dist/elN/:
-# confide, confide-utils, confide-client, confide-edge (x86_64) and
+# confide-server, confide-utils, confide-client, confide-edge (x86_64) and
 # confide-client-nautilus (noarch, the GNOME Files integration).
 #
 # Usage: docker/builders/build-rpm.sh [options] [8|9|all]   (default: all)
@@ -128,7 +128,7 @@ build_el() {
       [[ ${#rpms[@]} -gt 0 ]] || { echo "no RPMs produced" >&2; exit 1; }
       # The desktop integration is its own noarch package; confide-client
       # must be the bare ftc (for servers and headless VMs).
-      for name in confide confide-utils confide-client confide-edge; do
+      for name in confide-server confide-utils confide-client confide-edge; do
         ls ./"$name-$VERSION"-*.el"$EL".x86_64.rpm >/dev/null \
           || { echo "ERROR: no $name x86_64 RPM" >&2; exit 1; }
       done
@@ -161,7 +161,7 @@ build_el() {
       fi
       # The edge alone first: it must not need anything of the server.
       dnf -y install /rpms/confide-edge-*.rpm
-      if rpm -q confide; then echo "ERROR: confide-edge pulled in the server" >&2; exit 1; fi
+      if rpm -q confide-server; then echo "ERROR: confide-edge pulled in the server" >&2; exit 1; fi
       confide-edge --version
       getent passwd confide-edge
       test "$(stat -c "%U:%G %a" /etc/confide-edge/edge.toml)" = "root:confide-edge 640"
@@ -178,7 +178,7 @@ build_el() {
       echo secret | confide-passwd
       getent passwd confide
       test "$(stat -c "%U:%G %a" /etc/confide/server.toml)" = "root:confide 640"
-      rpm -qc confide | grep -Fx /etc/confide/server.toml
+      rpm -qc confide-server | grep -Fx /etc/confide/server.toml
       test -f /usr/lib/systemd/system/confide-server.service
 
       # The desktop integration on top: pulls in zenity, needs the same ftc.

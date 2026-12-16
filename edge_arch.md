@@ -601,7 +601,7 @@ The edge is built from the same repository and version as the server, but is a s
 | Executable | `/usr/bin/confide-server` | `/usr/bin/confide-edge` |
 | CMake target / dir | `src/app/main` | `src/app/edge` |
 | CPack component | `server` | `edge` |
-| Package (.deb / .rpm) | `confide` | `confide-edge` |
+| Package (.deb / .rpm) | `confide-server` | `confide-edge` |
 | Config | `/etc/confide/server.toml` | `/etc/confide-edge/edge.toml` (from `config/edge.example.toml`) |
 | System user | `confide` | `confide-edge` (separate, so a compromise of one does not give access to the other's secrets) |
 | systemd unit | `confide-server.service` | `confide-edge.service` |

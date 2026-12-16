@@ -78,7 +78,7 @@ endif()
 
 # -----------------------------------------------------------------------------
 # Packaging: one .deb/.rpm per install() COMPONENT
-#   server -> confide         (confide-server)
+#   server -> confide-server  (confide-server)
 #   utils  -> confide-utils   (confide-passwd)
 #   client -> confide-client  (ftc, /etc/ftc/ftc.toml)
 #   nautilus -> confide-client-nautilus  (GNOME Files menu items; Linux only)
@@ -102,7 +102,7 @@ if(TARGET confide-edge)
 endif()
 set(CPACK_DEB_COMPONENT_INSTALL ON)
 
-set(CPACK_DEBIAN_SERVER_PACKAGE_NAME confide)
+set(CPACK_DEBIAN_SERVER_PACKAGE_NAME confide-server)
 set(CPACK_DEBIAN_UTILS_PACKAGE_NAME confide-utils)
 set(CPACK_DEBIAN_CLIENT_PACKAGE_NAME confide-client)
 set(CPACK_DEBIAN_NAUTILUS_PACKAGE_NAME confide-client-nautilus)
@@ -132,8 +132,8 @@ set(CPACK_DEBIAN_NAUTILUS_PACKAGE_SHLIBDEPS OFF)
 set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
 
-# confide: server.toml is a conffile (kept on upgrade if edited), the scripts
-# add the confide user and handle the service.
+# confide-server: server.toml is a conffile (kept on upgrade if edited), the
+# scripts add the confide user and handle the service.
 set(CPACK_DEBIAN_SERVER_PACKAGE_CONTROL_EXTRA
   ${CMAKE_CURRENT_SOURCE_DIR}/packaging/deb/conffiles
   ${CMAKE_CURRENT_SOURCE_DIR}/packaging/deb/postinst
@@ -156,7 +156,7 @@ set(CPACK_DEBIAN_CLIENT_PACKAGE_CONTROL_EXTRA
 # RPM (EL8/EL9 CI jobs run `cpack -G RPM`): same components,
 # <name>-<version>-1.el<N>.<arch>.rpm, Requires: from the linked shared libraries.
 set(CPACK_RPM_COMPONENT_INSTALL ON)
-set(CPACK_RPM_SERVER_PACKAGE_NAME confide)
+set(CPACK_RPM_SERVER_PACKAGE_NAME confide-server)
 set(CPACK_RPM_UTILS_PACKAGE_NAME confide-utils)
 set(CPACK_RPM_CLIENT_PACKAGE_NAME confide-client)
 set(CPACK_RPM_NAUTILUS_PACKAGE_NAME confide-client-nautilus)
@@ -175,8 +175,8 @@ set(CPACK_RPM_NAUTILUS_PACKAGE_RECOMMENDS "nautilus-python, libnotify")
 # it into __pycache__ files that the generated file list doesn't have.
 set(CPACK_RPM_SPEC_MORE_DEFINE "%define _python_bytecompile_extra 0")
 
-# confide: same as the .deb. The confide user is made in %pre so that the
-# files below can belong to its group.
+# confide-server: same as the .deb. The confide user is made in %pre so that
+# the files below can belong to its group.
 set(CPACK_RPM_SERVER_PACKAGE_REQUIRES_PRE "shadow-utils")
 set(CPACK_RPM_SERVER_PRE_INSTALL_SCRIPT_FILE ${CMAKE_CURRENT_SOURCE_DIR}/packaging/rpm/pre.sh)
 set(CPACK_RPM_SERVER_POST_INSTALL_SCRIPT_FILE ${CMAKE_CURRENT_SOURCE_DIR}/packaging/rpm/post.sh)
