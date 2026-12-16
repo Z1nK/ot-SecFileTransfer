@@ -11,7 +11,33 @@ Each release is split into two parts:
 
 ## [Unreleased]
 
+### Business logic
+
+#### Added
+- **Edge: `confide-edge`, a relay between network zones** (see [edge_arch.md](edge_arch.md)). It passes the server-to-server API (`/internal/*`) from one zone to the next, so two servers that can't reach each other can still exchange transactions. It does not hold transactions, files or users, and keeps nothing on disk. Phase 1 of the design:
+  - **Mutual TLS on every hop, with trust per neighbour.** Each `[[neighbor]]` names the CA that signs its certificate and the name it must carry (`cert_name`). A certificate from another neighbour's CA is refused, even for a valid name, so several organisations can share one edge.
+  - **`send_to` policy**: the destinations each neighbour may push to (`["*"]` for any). A refused push is answered `403` and logged.
+  - **Routes with failover**: `[[route]]` lists the next hops for a destination (`"*"` for any other). A hop that can't be reached is skipped for `hop_down_s` and the next one is tried. `X-Confide-Via` stops routing loops and paths longer than `max_hops`.
+  - **End-to-end answers**: the sender gets the destination server's own answer, unchanged. The edge never acknowledges anything itself (`ack = "end_to_end"`, the only mode in this version). A next hop that fails or stalls (`stall_s`) gives `503`, and the forwarder retries and resumes as usual.
+  - **Memory buffer**: request bodies pass through a fixed pool (`[buffer] max_bytes`) that is allocated at startup and locked in RAM. A fast sender to a slow next hop is slowed down, not buffered without limit. A stream may hold about its drain rate × `max_drain_s`, and each stream keeps a reserved share. When the pool is full, new pushes get `429` and are retried later.
+  - **Nothing on disk**: no core dumps, no swap, logs to stdout (the journal) only, and a systemd unit with no writable path.
+  - **Status page**: `GET /status` on `[management]` (loopback by default, Bearer token) shows buffer use, active streams, counters per route and neighbour, hops that are down and certificate expiry dates. Certificates that expire within 30 days are warned about at startup and once a day.
+  - **Audit lines**: one `relayed` line per connection (transaction, from, destination, next hop, bytes, result; file paths only with `log_paths`), and `denied` lines rate-limited to one per source per minute.
+- **Server: `[peer_listener]`**, a second HTTPS port for the server-to-server API. It requires a client certificate from a configured `[[edge]]`, or from a `[[peer]]` with `ca`. When it is set, `/internal/*` is no longer served on the user port. Refused certificates are logged.
+- **Server: `[[edge]]` and `via` on a `[[peer]]`.** A peer with `via = ["edge1", "edge1b"]` is reached through those edges, in order. If the first one can't be reached, the forwarder tries the next. The business log and the admin peer list show the edge used (`via`).
+- **Server: relay headers checked.** A push for another server (`X-Confide-Destination`) is refused with `422 unknown_destination` ("this is siteX, not siteY"); an unknown `X-Confide-Relay` version with `400`.
+
 ### Technical
+
+#### Added
+- **Edge**:
+  - The `confide-edge` binary (`src/app/edge`) on the `edge` library (`src/lib/confide/edge`: config, router, chunk pool, relay, audit, stats, management); `BUILD_EDGE` option (default ON, Linux only).
+  - A configure-time link guard: the build fails if `confide-edge` reaches `transaction`, `storage`, `retention`, `api`, `auth`, `ldapclient` or `forwarder`.
+  - The `confide-edge` package (`.deb`/`.rpm`) with `/etc/confide-edge/edge.toml` (from [edge.example.toml](config/edge.example.toml)), its own `confide-edge` user and a hardened `confide-edge.service`. It does not depend on the server package; CI installs it alone on a clean EL host.
+- `net/wire` (status codes, error bodies and the relay header names, shared by server and edge), `net/tls_trust` (`NeighborTrust`, server and client TLS contexts), `config/toml_util` (TOML helpers shared by both config parsers, `parse_size("256MiB")`).
+- `HttpClient` options `client_cert`, `client_key`, `server_name` and `extra_headers`.
+- `TransactionHandlers::register_user_routes` / `register_internal_routes`; `ServerOptions::client_trust`.
+- Tests: neighbour trust (with a test PKI), relay config, forwarder failover over edges, the peer listener refusing certificates, edge config, router, pool, audit, and relaying through an edge to a real mTLS server (byte-exact streaming, backpressure, stall, failover, policy).
 
 #### Changed
 - **The server package is now called `confide-server`** (`.deb` and `.rpm`), was `confide`, which users took for the client. No upgrade path from the old name: remove `confide`, install `confide-server` (`/etc/confide/server.toml`, the `confide` user and `/var/lib/confide` stay), then `systemctl enable --now confide-server`, as removing the old package disabled the service.
