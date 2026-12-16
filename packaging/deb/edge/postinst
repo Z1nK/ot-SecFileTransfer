@@ -1,0 +1,26 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+  # Its own user: a compromised edge must not reach the server's secrets.
+  # No home and nothing writable: the edge keeps nothing on disk.
+  if ! getent passwd confide-edge >/dev/null; then
+    useradd --system --user-group --home-dir /nonexistent --no-create-home \
+      --shell /usr/sbin/nologin --comment "Confide edge relay" confide-edge
+  fi
+  # The edge reads its config as confide-edge; the status token is there.
+  if ! dpkg-statoverride --list /etc/confide-edge >/dev/null; then
+    dpkg-statoverride --update --add root confide-edge 0750 /etc/confide-edge
+  fi
+  if ! dpkg-statoverride --list /etc/confide-edge/edge.toml >/dev/null; then
+    dpkg-statoverride --update --add root confide-edge 0640 /etc/confide-edge/edge.toml
+  fi
+  # Not enabled or started on install: edge.toml must be edited first.
+  # On upgrade a running edge is restarted.
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+    systemctl try-restart confide-edge.service || true
+  fi
+fi
+
+exit 0

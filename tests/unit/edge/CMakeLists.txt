@@ -12,3 +12,7 @@ confide_add_unit_tests(edge_tests
     ${PROJECT_NAMESPACE}::api-static
     test_support
 )
+
+# The shipped example config must load as it is.
+target_compile_definitions(edge_tests PRIVATE
+  CONFIDE_EDGE_EXAMPLE_CONFIG="${PROJECT_SOURCE_DIR}/config/edge.example.toml")

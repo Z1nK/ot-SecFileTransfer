@@ -67,6 +67,7 @@ jobs:
       - name: Check reported version
         run: |
           ./${{ env.BUILD_DIR }}/bin/confide-server --version | grep -Fx "confide-server ${{ env.VERSION }}"
+          ./${{ env.BUILD_DIR }}/bin/confide-edge --version | grep -Fx "confide-edge ${{ env.VERSION }}"
 
       - name: Create package
         run: cmake --build --preset ${{ env.CONFIGURE_PRESET }} --target package
@@ -75,8 +76,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: packages-deb
-          # confide, confide-utils, confide-client (amd64) and
-          # confide-client-nautilus (all)
+          # confide, confide-utils, confide-client, confide-edge (amd64)
+          # and confide-client-nautilus (all)
           path: ${{ env.BUILD_DIR }}/*_${{ env.VERSION }}_*.deb
           if-no-files-found: error
           retention-days: 1
@@ -161,6 +162,7 @@ jobs:
       - name: Check reported version
         run: |
           ./${{ env.BUILD_DIR }}/bin/confide-server --version | grep -Fx "confide-server ${{ env.VERSION }}"
+          ./${{ env.BUILD_DIR }}/bin/confide-edge --version | grep -Fx "confide-edge ${{ env.VERSION }}"
 
       - name: Create package
         working-directory: ${{ env.BUILD_DIR }}
@@ -185,8 +187,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: packages-rpm-el${{ matrix.el }}
-          # confide, confide-utils, confide-client (x86_64) and
-          # confide-client-nautilus (noarch)
+          # confide, confide-utils, confide-client, confide-edge (x86_64)
+          # and confide-client-nautilus (noarch)
           path: ${{ env.BUILD_DIR }}/*-${{ env.VERSION }}-*.el${{ matrix.el }}.*.rpm
           if-no-files-found: error
           retention-days: 1
@@ -210,6 +212,19 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: packages-rpm-el${{ matrix.el }}
+
+      # The edge goes on a machine of its own, in another network zone: it
+      # installs and runs without anything of the server.
+      - name: Install edge alone
+        run: |
+          dnf -y install ./confide-edge-*.rpm
+          if rpm -q confide; then echo "::error::confide-edge pulled in the server"; exit 1; fi
+          confide-edge --version
+          getent passwd confide-edge
+          test "$(stat -c '%U:%G %a' /etc/confide-edge)" = "root:confide-edge 750"
+          test "$(stat -c '%U:%G %a' /etc/confide-edge/edge.toml)" = "root:confide-edge 640"
+          rpm -qc confide-edge | grep -Fx /etc/confide-edge/edge.toml
+          test -f /usr/lib/systemd/system/confide-edge.service
 
       # As on a headless VM: everything but the desktop integration, which
       # must then be absent.

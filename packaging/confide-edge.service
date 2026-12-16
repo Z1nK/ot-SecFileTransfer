@@ -1,0 +1,54 @@
+# Same unit for Ubuntu and EL8. EL8 has systemd 239, so nothing newer is used.
+# Local changes: `systemctl edit confide-edge`, not this file.
+#
+# The edge keeps nothing on disk (edge_arch.md §8): no writable path at all,
+# logs go to the journal, the buffer is locked in memory.
+[Unit]
+Description=Confide edge relay
+Documentation=https://github.com/Z1nK/ot-SecFileTransfer
+# Neighbour host names are resolved when connecting.
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=confide-edge
+Group=confide-edge
+ExecStart=/usr/bin/confide-edge /etc/confide-edge/edge.toml
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+# No StateDirectory / LogsDirectory: nothing writable at all.
+ProtectSystem=strict
+ReadOnlyPaths=/
+PrivateTmp=yes
+ProtectHome=yes
+PrivateDevices=yes
+
+# The buffer is mlock()ed: allow it. No core files, no swap. MemorySwapMax
+# needs cgroup v2; EL8 uses v1 by default and ignores it, so run the edge on
+# a host without swap there.
+LimitMEMLOCK=infinity
+LimitCORE=0
+MemorySwapMax=0
+
+# A port below 1024 needs:
+# AmbientCapabilities=CAP_NET_BIND_SERVICE
+# and CapabilityBoundingSet=CAP_NET_BIND_SERVICE instead of the empty set.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

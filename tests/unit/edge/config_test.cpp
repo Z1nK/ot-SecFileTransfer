@@ -163,3 +163,18 @@ TEST(EdgeConfig, Errors) {
   expect_invalid(with("[log]\nformat = \"text\"\n"), "only \"json\"");
   expect_invalid(std::string{"name = \"edge1\"\n"}, "tls.cert and tls.key are required");
 }
+
+// config/edge.example.toml is what the package installs: it loads, with no
+// warning (every key known), and says what its comments say.
+TEST(EdgeConfig, ExampleConfigLoads) {
+  auto cfg = confide::edge::load_config(CONFIDE_EDGE_EXAMPLE_CONFIG);
+  ASSERT_TRUE(cfg) << cfg.error().detail;
+  EXPECT_TRUE(cfg->warnings.empty()) << cfg->warnings.front();
+  EXPECT_EQ(cfg->name, "edge1");
+  EXPECT_EQ(cfg->management.bind, "127.0.0.1");
+  EXPECT_EQ(cfg->management.port, 9090);
+  EXPECT_EQ(cfg->buffer.max_bytes, 256ULL << 20);
+  EXPECT_FALSE(cfg->buffer.allow_unlocked);
+  ASSERT_EQ(cfg->neighbors.size(), 2U);
+  EXPECT_EQ(cfg->routes.size(), 2U);
+}

@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+
+if [ -d /run/systemd/system ]; then
+  systemctl daemon-reload || true
+fi
+# The confide-edge user is kept (files the admin added may belong to it).
+if [ "$1" = purge ]; then
+  for path in /etc/confide-edge/edge.toml /etc/confide-edge; do
+    if dpkg-statoverride --list "$path" >/dev/null; then
+      dpkg-statoverride --remove "$path"
+    fi
+  done
+fi
+
+exit 0

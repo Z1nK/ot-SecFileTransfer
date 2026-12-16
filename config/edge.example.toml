@@ -1,0 +1,130 @@
+# confide-edge configuration (/etc/confide-edge/edge.toml).
+#
+# The edge relays the server-to-server API (/internal/*) between network
+# zones: it accepts pushes from neighbour servers or edges over mutual TLS,
+# checks who may send where, and passes each request on to the next hop.
+# It keeps nothing on disk; request bodies pass through a fixed buffer in
+# memory. See edge_arch.md for the design.
+#
+# This file is readable by the confide-edge group only (0640): the status
+# page token below is a secret. Relative paths are relative to this file.
+#
+# Every value shown is an example to adapt. Commented-out keys show their
+# default. Start the service once the file is complete:
+#   systemctl enable --now confide-edge
+#   journalctl -u confide-edge          # everything the edge logs
+
+# This edge's name: what X-Confide-Via carries and what the logs show.
+# 1-64 characters of [A-Za-z0-9._-].
+name = "edge1"
+
+# How long a next hop that could not be reached is skipped (seconds).
+#hop_down_s = 30
+# Most hops a request may have taken, this edge included. Stops routing loops.
+#max_hops = 4
+
+# Where neighbours connect. Every connection is mutual TLS: a neighbour
+# without a certificate from its configured CA is refused in the handshake.
+[listener]
+bind = "0.0.0.0"
+port = 8443
+# Network threads; 0 = one per core.
+#threads = 0
+
+# Presented to both sides: as server to the neighbours that push to this
+# edge, and as client to the next hop. Needs both serverAuth and clientAuth
+# in extendedKeyUsage. Readable by the confide-edge group, e.g.:
+#   install -d -m 0750 -g confide-edge /etc/confide-edge/tls
+#   install -m 0640 -g confide-edge edge1.key /etc/confide-edge/tls/
+[tls]
+cert = "/etc/confide-edge/tls/edge1.pem"
+key = "/etc/confide-edge/tls/edge1.key"
+
+# Status page: GET /status, plain HTTP, JSON (buffer use, streams, counters
+# per route and neighbour, certificate expiry). Keep it on loopback or a
+# management network.
+[management]
+#enabled = true
+# "host" or "host:port".
+bind = "127.0.0.1:9090"
+# Bearer token for /status, at least 16 characters (openssl rand -hex 16).
+# Required when bind is not a loopback address.
+#token = ""
+
+# The memory buffer that request bodies pass through. Allocated and locked
+# in memory at startup (never swapped; the unit sets LimitMEMLOCK).
+[buffer]
+# Total size. max_streams x min_stream_chunks x chunk_bytes must fit in it.
+max_bytes = "256MiB"
+# Most one request may hold, however fast it arrives.
+#per_conn_bytes = "512MiB"
+# Unit of allocation.
+#chunk_bytes = "1MiB"
+# Reserved per stream, so each one can always move.
+#min_stream_chunks = 2
+# Concurrent request bodies; one more is answered 429 (retried later).
+#max_streams = 64
+# A stream may hold about (drain rate x max_drain_s) bytes: enough to absorb
+# bursts, never so much that the sender times out waiting for the last byte.
+#max_drain_s = 120
+# What a stream may hold before its drain rate is known.
+#initial_conn_bytes = "16MiB"
+# Stop reading a stream at high_mark of what it may hold, resume below
+# low_mark.
+#high_mark = 1.0
+#low_mark = 0.75
+# The senders' I/O timeout (the servers' forwarder): how long the edge
+# waits for the destination's answer, e.g. while it re-hashes on commit.
+#sender_io_timeout_s = 300
+# A next hop that takes no data for this long ends the request with 503.
+#stall_s = 60
+# Only "end_to_end" in this version: the sender gets the destination's own
+# answer, nothing is acknowledged by the edge.
+#ack = "end_to_end"
+# Run even if the buffer can't be locked in memory (it could then be
+# swapped to disk). For tests only.
+#allow_unlocked = false
+
+[log]
+# trace, debug, info, warn, error.
+#level = "info"
+# File paths in the "relayed" audit lines. Off by default: names of files
+# can be sensitive.
+#log_paths = false
+
+# Neighbours: every machine that connects to this edge or that it connects
+# to. A neighbour is recognised by a certificate that carries cert_name
+# (subjectAltName) and is signed by its own ca; another organisation's CA
+# can't vouch for it.
+#
+# send_to lists the destinations pushes from this neighbour may name
+# (X-Confide-Destination); ["*"] allows any. Omit it for a neighbour that
+# only receives.
+
+[[neighbor]]
+name = "siteA"
+host = "sitea.org1.test"          # where to connect when it is a next hop
+port = 8443                       # its [peer_listener] port
+ca = "/etc/confide-edge/trust/org1-ca.pem"
+cert_name = "sitea.org1.test"     # default: host
+send_to = ["siteB"]
+
+[[neighbor]]
+name = "siteB"
+host = "siteb.org2.test"
+port = 8443
+ca = "/etc/confide-edge/trust/org2-ca.pem"
+cert_name = "siteb.org2.test"
+send_to = ["siteA"]
+
+# Routes: for each destination, the next hops in order of preference. A
+# next hop that can't be reached is marked down for hop_down_s and the next
+# one is tried. destination = "*" is the route for every other destination.
+
+[[route]]
+destination = "siteB"
+next = ["siteB"]
+
+[[route]]
+destination = "siteA"
+next = ["siteA"]

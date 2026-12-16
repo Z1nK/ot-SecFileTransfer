@@ -47,6 +47,17 @@ install(FILES config/server.example.toml
 install(FILES packaging/confide-server.service
         DESTINATION lib/systemd/system COMPONENT server)
 
+# Edge files outside bin/ (BUILD_EDGE, Linux only): its config, readable by
+# the confide-edge group only, and the unit. Nothing else: the edge has no
+# writable directory.
+if(TARGET confide-edge)
+  set(CONFIDE_EDGE_CONFIG_DIR "/etc/confide-edge" CACHE STRING "Where the edge config is installed")
+  install(FILES config/edge.example.toml
+          DESTINATION ${CONFIDE_EDGE_CONFIG_DIR} RENAME edge.toml COMPONENT edge)
+  install(FILES packaging/confide-edge.service
+          DESTINATION lib/systemd/system COMPONENT edge)
+endif()
+
 # ftc's system config (FTC_CONFIG_DIR above), all settings commented out:
 # admins fill in the server and CA for every user of the machine.
 if(UNIX)
@@ -71,6 +82,7 @@ endif()
 #   utils  -> confide-utils   (confide-passwd)
 #   client -> confide-client  (ftc, /etc/ftc/ftc.toml)
 #   nautilus -> confide-client-nautilus  (GNOME Files menu items; Linux only)
+#   edge   -> confide-edge    (confide-edge relay; BUILD_EDGE, Linux only)
 # -----------------------------------------------------------------------------
 set(CPACK_GENERATOR DEB)
 set(CPACK_PACKAGE_NAME confide)
@@ -85,16 +97,21 @@ set(CPACK_COMPONENTS_ALL server utils client)
 if(UNIX AND NOT APPLE)
   list(APPEND CPACK_COMPONENTS_ALL nautilus)
 endif()
+if(TARGET confide-edge)
+  list(APPEND CPACK_COMPONENTS_ALL edge)
+endif()
 set(CPACK_DEB_COMPONENT_INSTALL ON)
 
 set(CPACK_DEBIAN_SERVER_PACKAGE_NAME confide)
 set(CPACK_DEBIAN_UTILS_PACKAGE_NAME confide-utils)
 set(CPACK_DEBIAN_CLIENT_PACKAGE_NAME confide-client)
 set(CPACK_DEBIAN_NAUTILUS_PACKAGE_NAME confide-client-nautilus)
+set(CPACK_DEBIAN_EDGE_PACKAGE_NAME confide-edge)
 
 set(CPACK_COMPONENT_SERVER_DESCRIPTION "Confide secure file transfer server")
 set(CPACK_COMPONENT_UTILS_DESCRIPTION "Confide administration tools (confide-passwd)")
 set(CPACK_COMPONENT_CLIENT_DESCRIPTION "Confide command line client (ftc)")
+set(CPACK_COMPONENT_EDGE_DESCRIPTION "Confide edge relay: passes server-to-server transfers between network zones, keeping nothing on disk")
 set(CPACK_COMPONENT_NAUTILUS_DESCRIPTION "GNOME Files (Nautilus) menu items for ftc: Send with ftc, Get with ftc")
 
 # confide-client-nautilus: shell scripts and a Python file, the same for every
@@ -124,6 +141,14 @@ set(CPACK_DEBIAN_SERVER_PACKAGE_CONTROL_EXTRA
   ${CMAKE_CURRENT_SOURCE_DIR}/packaging/deb/postrm)
 set(CPACK_DEBIAN_PACKAGE_CONTROL_STRICT_PERMISSION ON)
 
+# confide-edge: as confide, with its own user and edge.toml. Depends on
+# nothing of the server.
+set(CPACK_DEBIAN_EDGE_PACKAGE_CONTROL_EXTRA
+  ${CMAKE_CURRENT_SOURCE_DIR}/packaging/deb/edge/conffiles
+  ${CMAKE_CURRENT_SOURCE_DIR}/packaging/deb/edge/postinst
+  ${CMAKE_CURRENT_SOURCE_DIR}/packaging/deb/edge/prerm
+  ${CMAKE_CURRENT_SOURCE_DIR}/packaging/deb/edge/postrm)
+
 # confide-client: /etc/ftc/ftc.toml is a conffile too.
 set(CPACK_DEBIAN_CLIENT_PACKAGE_CONTROL_EXTRA
   ${CMAKE_CURRENT_SOURCE_DIR}/packaging/deb/client/conffiles)
@@ -135,6 +160,7 @@ set(CPACK_RPM_SERVER_PACKAGE_NAME confide)
 set(CPACK_RPM_UTILS_PACKAGE_NAME confide-utils)
 set(CPACK_RPM_CLIENT_PACKAGE_NAME confide-client)
 set(CPACK_RPM_NAUTILUS_PACKAGE_NAME confide-client-nautilus)
+set(CPACK_RPM_EDGE_PACKAGE_NAME confide-edge)
 set(CPACK_RPM_FILE_NAME RPM-DEFAULT)
 set(CPACK_RPM_PACKAGE_RELEASE 1)
 set(CPACK_RPM_PACKAGE_RELEASE_DIST ON)
@@ -159,6 +185,15 @@ set(CPACK_RPM_SERVER_POST_UNINSTALL_SCRIPT_FILE ${CMAKE_CURRENT_SOURCE_DIR}/pack
 set(CPACK_RPM_SERVER_USER_FILELIST
   "%dir %attr(0750,root,confide) /etc/confide"
   "%config(noreplace) %attr(0640,root,confide) /etc/confide/server.toml")
+# confide-edge: same as the .deb.
+set(CPACK_RPM_EDGE_PACKAGE_REQUIRES_PRE "shadow-utils")
+set(CPACK_RPM_EDGE_PRE_INSTALL_SCRIPT_FILE ${CMAKE_CURRENT_SOURCE_DIR}/packaging/rpm/edge/pre.sh)
+set(CPACK_RPM_EDGE_POST_INSTALL_SCRIPT_FILE ${CMAKE_CURRENT_SOURCE_DIR}/packaging/rpm/edge/post.sh)
+set(CPACK_RPM_EDGE_PRE_UNINSTALL_SCRIPT_FILE ${CMAKE_CURRENT_SOURCE_DIR}/packaging/rpm/edge/preun.sh)
+set(CPACK_RPM_EDGE_POST_UNINSTALL_SCRIPT_FILE ${CMAKE_CURRENT_SOURCE_DIR}/packaging/rpm/edge/postun.sh)
+set(CPACK_RPM_EDGE_USER_FILELIST
+  "%dir %attr(0750,root,confide-edge) /etc/confide-edge"
+  "%config(noreplace) %attr(0640,root,confide-edge) /etc/confide-edge/edge.toml")
 # confide-client: readable by every user, kept on upgrade if edited.
 set(CPACK_RPM_CLIENT_USER_FILELIST
   "%dir %attr(0755,root,root) ${FTC_CONFIG_DIR}"
