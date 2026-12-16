@@ -17,6 +17,7 @@
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/json.hpp>
@@ -151,20 +152,54 @@ std::string pattern_sha(std::uint64_t size) {
   return sha.finish().value().to_hex();
 }
 
-// A port nothing listens on for as long as it lives: bound but not
-// listening, so connects are refused and no other test can take it (no
-// SO_REUSEADDR).
-class ClosedPort {
+// A next hop that is down: accepts and closes at once, so the TLS
+// handshake fails right away. (A closed port is not reliable: under load,
+// a connect to it was seen to succeed and hang.)
+class DeadHop {
 public:
-  ClosedPort() {
-    socket_.open(asio::ip::tcp::v4());
-    socket_.bind({asio::ip::make_address("127.0.0.1"), 0});
+  DeadHop() {
+    // bind(0) may pick a port that outgoing connections of parallel tests
+    // use, and listen() then fails: try another.
+    for (int attempt = 0;; ++attempt) {
+      try {
+        acceptor_ = asio::ip::tcp::acceptor{io_, {asio::ip::make_address("127.0.0.1"), 0}};
+        break;
+      } catch (const boost::system::system_error&) {
+        if (attempt == 10) {
+          throw;
+        }
+      }
+    }
+    port_ = acceptor_.local_endpoint().port();
+    accept();
+    thread_ = std::thread([this] { io_.run(); });
   }
-  std::uint16_t port() const { return socket_.local_endpoint().port(); }
+  ~DeadHop() {
+    asio::post(io_, [this] { acceptor_.close(); });
+    thread_.join();
+  }
+  DeadHop(const DeadHop&) = delete;
+  DeadHop& operator=(const DeadHop&) = delete;
+  DeadHop(DeadHop&&) = delete;
+  DeadHop& operator=(DeadHop&&) = delete;
+
+  std::uint16_t port() const { return port_; }
 
 private:
+  void accept() {
+    acceptor_.async_accept([this](boost::system::error_code ec, asio::ip::tcp::socket s) {
+      if (ec) {
+        return;  // closed
+      }
+      s.close();
+      accept();
+    });
+  }
+
   asio::io_context io_;
-  asio::ip::tcp::socket socket_{io_};
+  asio::ip::tcp::acceptor acceptor_{io_};
+  std::uint16_t port_ = 0;
+  std::thread thread_;
 };
 
 class EdgeRelayTest : public ::testing::Test {
@@ -418,7 +453,7 @@ next = [{}]
   }
 
   fs::path dir_;
-  ClosedPort dead_;
+  DeadHop dead_;
   std::optional<TestPki> pki_;
   CertFiles org1_, org2_, sitea_, edge1_, siteb_;
   Lines tech_lines_;

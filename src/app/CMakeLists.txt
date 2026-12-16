@@ -1,4 +1,7 @@
 add_subdirectory(cli)
+if(TARGET edge)
+  add_subdirectory(edge)
+endif()
 if(WITH_EXAMPLES)
   add_subdirectory(examples)
 endif()
