@@ -180,19 +180,19 @@ Things the graph shows:
 
 External libraries, per target:
 
-| Target | PUBLIC | PRIVATE |
-|---|---|---|
-| `common` | | Boost (headers: Uuid), OpenSSL::Crypto (SHA-256) |
-| `logging` | Threads | |
-| `config` | | toml11 |
-| `auth` | | OpenSSL::Crypto (PBKDF2, token hashes) |
-| `ldapclient` | | OpenLDAP (pkg-config) |
-| `transaction` | | Boost.JSON (meta.json, manifest.json) |
-| `api` | Boost (Asio, Beast), OpenSSL::SSL, Threads | Boost.JSON |
-| `net` | Boost (headers) | Boost.JSON, OpenSSL::SSL, Threads |
-| `forwarder` | | Boost.JSON |
-| `client` | Boost (headers), Boost.JSON | toml11 (config files) |
-| `ftc` | | Boost.JSON, Boost.ProgramOptions, OpenSSL::SSL, Threads |
+| Target        | PUBLIC                                     | PRIVATE                                                 |
+| ------------- | ------------------------------------------ | ------------------------------------------------------- |
+| `common`      |                                            | Boost (headers: Uuid), OpenSSL::Crypto (SHA-256)        |
+| `logging`     | Threads                                    |                                                         |
+| `config`      |                                            | toml11                                                  |
+| `auth`        |                                            | OpenSSL::Crypto (PBKDF2, token hashes)                  |
+| `ldapclient`  |                                            | OpenLDAP (pkg-config)                                   |
+| `transaction` |                                            | Boost.JSON (meta.json, manifest.json)                   |
+| `api`         | Boost (Asio, Beast), OpenSSL::SSL, Threads | Boost.JSON                                              |
+| `net`         | Boost (headers)                            | Boost.JSON, OpenSSL::SSL, Threads                       |
+| `forwarder`   |                                            | Boost.JSON                                              |
+| `client`      | Boost (headers), Boost.JSON                | toml11 (config files)                                   |
+| `ftc`         |                                            | Boost.JSON, Boost.ProgramOptions, OpenSSL::SSL, Threads |
 
 ### Error model
 
@@ -203,18 +203,18 @@ same `Error`. Errors bubble up unchanged to the handler, which turns
 `Error::code` into an HTTP status with `status_for()`
 ([api/http.cpp](src/lib/confide/api/http.cpp)):
 
-| ErrCode | HTTP |
-|---|---|
-| validation | 400 |
-| auth | 401 |
-| forbidden | 403 (handlers send **404** instead, so ids can't be probed) |
-| notfound | 404 |
-| conflict | 409 (the router uses it for **405** method not allowed) |
-| gone | 410 |
-| integrity, unknown_destination | 422 |
-| unavailable | 503 (also: LDAP unreachable) |
-| throttled | 429 (too many wrong passwords, see §4.3) |
-| io, internal | 500 |
+| ErrCode                        | HTTP                                                        |
+| ------------------------------ | ----------------------------------------------------------- |
+| validation                     | 400                                                         |
+| auth                           | 401                                                         |
+| forbidden                      | 403 (handlers send **404** instead, so ids can't be probed) |
+| notfound                       | 404                                                         |
+| conflict                       | 409 (the router uses it for **405** method not allowed)     |
+| gone                           | 410                                                         |
+| integrity, unknown_destination | 422                                                         |
+| unavailable                    | 503 (also: LDAP unreachable)                                |
+| throttled                      | 429 (too many wrong passwords, see §4.3)                    |
+| io, internal                   | 500                                                         |
 
 Error body: `{"error":"<code>","detail":"..."}` (`error_body()`).
 
@@ -293,32 +293,53 @@ Registered in `TransactionHandlers::register_routes()`
 `Route{method, pattern, access, handler}`; the handler is a lambda that calls
 the member function: `[this, fn](RequestContext& ctx) { return (this->*fn)(ctx); }`.
 
-| Method | Pattern | Access | Handler | Service call |
-|---|---|---|---|---|
-| POST | `/transactions` | user | `create` | `service.create` |
-| GET | `/transactions?box=in\|out` | user | `list` | `service.list` |
-| GET | `/transactions/{id}` | user | `get` | `service.get` |
-| POST | `/transactions/{id}/commit` | user | `commit` | `service.commit` |
-| GET | `/transactions/{id}/files` | user | `list_files` | `service.get` |
-| PUT | `/transactions/{id}/files/{path*}` | user | `upload` | `service.begin_upload` → `PendingUpload` |
-| GET | `/transactions/{id}/files/{path*}` | user | `download` | `service.open_download` + `service.get` |
-| DELETE | `/transactions/{id}/files/{path*}` | user | `remove_file` | `service.remove_file` |
-| POST | `/internal/transactions` | peer | `receive` | `service.receive` |
-| GET | `/internal/transactions/{id}` | peer | `get` | `service.get` (the pushing peer may read) |
-| PUT | `/internal/transactions/{id}/files/{path*}` | peer | `upload` | (same as user upload) |
-| POST | `/internal/transactions/{id}/commit` | peer | `commit` | (same as user commit) |
-| POST | `/auth/token` | password | `AuthHandlers::login` | `auth.issue_token` |
-| DELETE | `/auth/token` | user | `AuthHandlers::logout` | `auth.revoke_token` |
-| POST | `/admin/token` | admin_password | `AdminHandlers::login` | `sessions.issue_admin_token` |
-| DELETE | `/admin/token` | admin | `AdminHandlers::logout` | `auth.revoke_token` |
-| GET | `/admin/transactions` | admin | `AdminHandlers::list` | `service.admin_list` |
-| GET | `/admin/transactions/{id}` | admin | `AdminHandlers::get` | `service.admin_get` |
-| DELETE | `/admin/transactions/{id}` | admin | `AdminHandlers::remove` | `service.admin_delete` |
-| PUT | `/admin/transactions/{id}/retention` | admin | `AdminHandlers::retention` | `service.set_retention` |
-| GET | `/admin/status` | admin | `AdminHandlers::status` | `service.admin_list`, `list_outgoing`, `sessions.sessions` |
-| GET | `/admin/sessions` | admin | `AdminHandlers::sessions` | `sessions.sessions` |
-| DELETE | `/admin/sessions/{user}` | admin | `AdminHandlers::revoke_user` | `sessions.revoke_user` |
-| GET | `/admin/log` | admin | `AdminHandlers::log` | `logging::read_business_log` |
+**User API**: `TransactionHandlers`, access `user`.
+
+| Method | Pattern                            | Handler       | Service call                             |
+| ------ | ---------------------------------- | ------------- | ---------------------------------------- |
+| POST   | `/transactions`                    | `create`      | `service.create`                         |
+| GET    | `/transactions?box=in\|out`        | `list`        | `service.list`                           |
+| GET    | `/transactions/{id}`               | `get`         | `service.get`                            |
+| POST   | `/transactions/{id}/commit`        | `commit`      | `service.commit`                         |
+| GET    | `/transactions/{id}/files`         | `list_files`  | `service.get`                            |
+| PUT    | `/transactions/{id}/files/{path*}` | `upload`      | `service.begin_upload` → `PendingUpload` |
+| GET    | `/transactions/{id}/files/{path*}` | `download`    | `service.open_download` + `service.get`  |
+| DELETE | `/transactions/{id}/files/{path*}` | `remove_file` | `service.remove_file`                    |
+
+**Server-to-server API**: `TransactionHandlers`, access `peer`.
+
+| Method | Pattern                                     | Handler   | Service call          |
+| ------ | ------------------------------------------- | --------- | --------------------- |
+| POST   | `/internal/transactions`                    | `receive` | `service.receive`     |
+| GET    | `/internal/transactions/{id}`               | `get`     | `service.get` ¹       |
+| PUT    | `/internal/transactions/{id}/files/{path*}` | `upload`  | (same as user upload) |
+| POST   | `/internal/transactions/{id}/commit`        | `commit`  | (same as user commit) |
+
+¹ The pushing peer may read the transaction it pushed.
+
+**Tokens**: `AuthHandlers` (`/auth`) and `AdminHandlers` (`/admin`).
+
+| Method | Pattern        | Access           | Handler  | Service call                 |
+| ------ | -------------- | ---------------- | -------- | ---------------------------- |
+| POST   | `/auth/token`  | `password`       | `login`  | `auth.issue_token`           |
+| DELETE | `/auth/token`  | `user`           | `logout` | `auth.revoke_token`          |
+| POST   | `/admin/token` | `admin_password` | `login`  | `sessions.issue_admin_token` |
+| DELETE | `/admin/token` | `admin`          | `logout` | `auth.revoke_token`          |
+
+**Admin API**: `AdminHandlers`, access `admin`.
+
+| Method | Pattern                              | Handler       | Service call                 |
+| ------ | ------------------------------------ | ------------- | ---------------------------- |
+| GET    | `/admin/transactions`                | `list`        | `service.admin_list`         |
+| GET    | `/admin/transactions/{id}`           | `get`         | `service.admin_get`          |
+| DELETE | `/admin/transactions/{id}`           | `remove`      | `service.admin_delete`       |
+| PUT    | `/admin/transactions/{id}/retention` | `retention`   | `service.set_retention`      |
+| GET    | `/admin/status`                      | `status`      | see ²                        |
+| GET    | `/admin/sessions`                    | `sessions`    | `sessions.sessions`          |
+| DELETE | `/admin/sessions/{user}`             | `revoke_user` | `sessions.revoke_user`       |
+| GET    | `/admin/log`                         | `log`         | `logging::read_business_log` |
+
+² `service.admin_list`, `list_outgoing` and `sessions.sessions`.
 
 The `/admin/*` routes ([api/admin_handlers.cpp](src/lib/confide/api/admin_handlers.cpp))
 are registered by `main` only when `auth.admin_group` is set.
@@ -328,13 +349,16 @@ are registered by `main` only when `auth.admin_group` is set.
 `Access` ([api/router.hpp](src/lib/confide/api/router.hpp)) says which credentials
 the server accepts before the handler runs:
 
-| Access | Authorization header |
-|---|---|
-| `user` | `Basic base64(user:pass)` **or** `Bearer ftu_<token>` |
-| `password` | `Basic` only (a token must not buy a new token) |
-| `peer` | `Bearer <peer accept_token>`; user tokens are refused |
-| `admin` | `Basic` **or** `Bearer fta_<admin token>`, then `is_member(user, auth.admin_group)` on every request; not a member = 403 |
-| `admin_password` | `Basic` only, same membership check (POST /admin/token) |
+| Access           | Authorization header                                         |
+| ---------------- | ------------------------------------------------------------ |
+| `user`           | `Basic base64(user:pass)` **or** `Bearer ftu_<token>`        |
+| `password`       | `Basic` only (a token must not buy a new token)              |
+| `peer`           | `Bearer <peer accept_token>`; user tokens are refused        |
+| `admin`          | `Basic` **or** `Bearer fta_<admin token>`, plus membership ³ |
+| `admin_password` | `Basic` only, plus membership ³ (POST /admin/token)          |
+
+³ `is_member(user, auth.admin_group)` is checked on every request; a user who
+is not a member gets 403.
 
 User (`ftu_`) and admin (`fta_`) tokens live in one `SessionStore` with a
 `Scope`; `verify` only accepts a token of the scope the route asks for, so an
@@ -481,11 +505,11 @@ Impl::dispatch(ex)
 ([auth/login_limiter.cpp](src/lib/confide/auth/login_limiter.cpp)), one mutex.
 Three counters per failure, user names lowercased:
 
-| Key | Free failures | Stops |
-|---|---|---|
-| `p:<user>:<ip>` | 5 | one user mistyping |
-| `s:<ip>` | 20 | one address trying many names |
-| `u:<user>` | 50 | many addresses trying one name |
+| Key             | Free failures | Stops                          |
+| --------------- | ------------- | ------------------------------ |
+| `p:<user>:<ip>` | 5             | one user mistyping             |
+| `s:<ip>`        | 20            | one address trying many names  |
+| `u:<user>`      | 50            | many addresses trying one name |
 
 Past the free count, each failure blocks the key for `30 s × 2^n`, capped
 at 900 s. `check()` refuses (429, `retry in N s`) while any of the three
@@ -500,15 +524,23 @@ Handlers never see the socket. They use `api::Exchange`
 ([api/http.hpp](src/lib/confide/api/http.hpp)), implemented by
 `SessionExchange<Stream>` in server.cpp (and by a fake in tests).
 
-| Method | What it does |
-|---|---|
-| `request()` | the parsed header |
-| `remote_address()` | client IP (`SessionExchange` only, used by `dispatch` for the LoginLimiter) |
-| `read_body(buf)` | sends `100 Continue` if the client asked (`send_continue()`), then `co_await http::async_read(stream, buffer, parser)` with the parser's body pointed at `buf`. Returns bytes read, 0 at end of body. Body is never fully in memory. |
-| `read_body_string(max)` | loops `read_body()` into a `std::string` (for JSON bodies), rejects > max |
-| `send(Response)` | `write_response()`: builds `http::response<string_body>`, sets `Server`, `Content-Type`, keep-alive, `co_await http::async_write` |
-| `send_file(Download&, sha256)` | writes header (`application/octet-stream`, `Content-Length`, `X-Checksum-SHA256`) with `async_write_header`, then loops `file.read(1 MiB)` (offloaded) → `async_write` chunk |
-| `responded()` | true once `send` / `send_file` started |
+- **`request()`**: the parsed header.
+- **`remote_address()`**: the client IP (`SessionExchange` only, used by
+  `dispatch` for the LoginLimiter).
+- **`read_body(buf)`**: sends `100 Continue` if the client asked
+  (`send_continue()`), then `co_await http::async_read(stream, buffer,
+  parser)` with the parser's body pointed at `buf`. Returns the bytes read,
+  0 at the end of the body. The body is never fully in memory.
+- **`read_body_string(max)`**: loops `read_body()` into a `std::string`
+  (for JSON bodies); rejects more than `max`.
+- **`send(Response)`**: `write_response()` builds an
+  `http::response<string_body>`, sets `Server`, `Content-Type` and
+  keep-alive, then `co_await http::async_write`.
+- **`send_file(Download&, sha256)`**: writes the header
+  (`application/octet-stream`, `Content-Length`, `X-Checksum-SHA256`) with
+  `async_write_header`, then loops `file.read(1 MiB)` (offloaded) →
+  `async_write` per chunk.
+- **`responded()`**: true once `send` / `send_file` has started.
 
 Keep-alive is kept only if the client wants it **and** the body was fully
 read; otherwise the leftover body bytes would be parsed as the next request.
